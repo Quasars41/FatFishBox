@@ -51,6 +51,6 @@
 ## 四、实现备注
 
 - **内容槽位的坐标系**：`SettingsCard` 的 content 槽位是库创建的子面板，应用放在其中的控件使用槽位局部坐标。用 `append` 直接放进该子面板的复合控件（例如 `ToggleSwitch`）会带着自己的标题栏偏移，绘制位置与命中区域不一致；因此模型启用改用宿主创建的 `CheckBox`（`CheckBox::apply`），它和输入框、下拉框一样落在槽位的命中几何里。
-- **列表视口必须是 page 表面**：列表滚动视口只负责裁剪，要用 `SurfaceKind::page`。用 `panel()`（`SurfaceKind::panel`）创建时，渲染器会按面板绘制它在边界处的边线/阴影，在列表右侧表现为一条 2 DIP 的竖线，看着像滚动条旁多出来的分割线。列表视口改为 page 表面后该线条消失，同时视口比卡片多留几个 DIP，避免卡片圆角被裁切。
+- **列表视口**使用根表面下的透明面板。卡片、卡片内的控件和引导表单沿用视口的局部坐标与裁剪范围。面板标记为 `scroll_view`，由应用提供唯一的 `ScrollBar`。离屏回归测试覆盖列表顶部、中段和底部，核对固定页头、页脚以及设置页的右边缘。
 - **主题**：`ThemeResources` 同时提供浅色与深色色板，并在窗口内切换；「跟随系统」读取 `AppsUseLightTheme`，并响应 `WM_SETTINGCHANGE`。
 - **窗口材质**：窗口以 `WS_EX_NOREDIRECTIONBITMAP` 创建，使用库的预乘合成链，并通过 `DWMWA_SYSTEMBACKDROP_TYPE` 请求 Mica / Mica 替代 / 亚克力；系统不支持时自动回退为不透明，主题切换时同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`。

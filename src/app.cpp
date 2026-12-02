@@ -75,6 +75,7 @@ struct ListViewport {
     std::string key;
     Rect bounds{};
     double offset=0, maximum=0;
+    std::string_view surface;
 };
 std::shared_ptr<ImageSource> embedded_logo() {
     const auto module=GetModuleHandleW(nullptr);
@@ -288,7 +289,7 @@ public:
         refresh_sessions_automatically();
     }
     void render_offscreen(std::string_view page, const fatfish::fs::path& output, UINT width, UINT height, UINT dpi,
-                          std::string_view theme={}) {
+                          std::string_view theme,unsigned scroll_percent) {
         if (theme=="light") appearance_.theme="light";
         else if (theme=="dark") appearance_.theme="dark";
         initialize_view();
@@ -309,6 +310,11 @@ public:
         if (page_=="connection" || page_=="onboarding") load_connection();
         const DpiScale scale(dpi);
         build_view(float(scale.dips(width)),float(scale.dips(height)),false);
+        if (scroll_percent>0) {
+            for (auto& view:viewports_)
+                if (view.bounds.bottom>view.bounds.top) view.offset=view.maximum*scroll_percent/100;
+            build_view(float(scale.dips(width)),float(scale.dips(height)),false);
+        }
         std::vector<unsigned char> png;
         if (FAILED(renderer_.capture_offscreen(width,height,dpi,model_,layout_,theme_,png)))
             throw std::runtime_error("离屏渲染失败");
@@ -528,13 +534,20 @@ public:
             int index = current == controls.end() ? (step > 0 ? 0 : n - 1) : (int(current-controls.begin()) + n + step) % n;
             model_.focused = controls[index];
             model_.focus_visible = true;
-            if (const auto* control=widget(model_,model_.focused); control && control->surface.starts_with("settings.")) {
-                const auto& view=viewport(List::settings);
-                const auto bounds=control_bounds(model_.focused);
-                if (bounds.top<view.bounds.top)
-                    move_list(List::settings,view.offset+(bounds.top-view.bounds.top)/row_height);
-                else if (bounds.bottom>view.bounds.bottom)
-                    move_list(List::settings,view.offset+(bounds.bottom-view.bounds.bottom)/row_height);
+            if (const auto* control=widget(model_,model_.focused)) {
+                const auto list=std::ranges::find_if(lists,[&](List item) {
+                    const auto& view=viewport(item);
+                    return !view.surface.empty() && (control->surface==view.surface ||
+                        layout_.belongs_to(control->surface,view.surface));
+                });
+                if (list!=lists.end()) {
+                    const auto& view=viewport(*list);
+                    const auto bounds=control_bounds(model_.focused);
+                    if (bounds.top<view.bounds.top)
+                        move_list(*list,view.offset+(bounds.top-view.bounds.top)/row_height);
+                    else if (bounds.bottom>view.bounds.bottom)
+                        move_list(*list,view.offset+(bounds.bottom-view.bounds.bottom)/row_height);
+                }
             }
             if (auto* box = widget(model_,model_.focused); box && box->kind == WidgetKind::textbox)
                 TextEditor::focus(model_.ui,box->value,model_.focused);
@@ -1407,6 +1420,30 @@ private:
         surface.header_height = surface.horizontal_padding = surface.bottom_padding = 0;
         model_.ui.surfaces.push_back(std::move(surface));
     }
+    static constexpr float list_gutter=ScrollBar::thickness_dip+2;
+    float clipped_list(List list,std::string_view key,Rect box,float extent,std::wstring name) {
+        auto& view=viewport(list);
+        view.surface=key;
+        view.bounds={box.left,box.top+title_bar_.height(),box.right,box.bottom+title_bar_.height()};
+        const float height=box.bottom-box.top;
+        view.maximum=std::max(0.f,extent-height)/row_height;
+        view.offset=std::clamp(view.offset,0.0,view.maximum);
+
+        const float bar_left=box.right-ScrollBar::thickness_dip;
+        panel(std::string(key),{box.left,box.top,bar_left,box.bottom},SurfaceVisual::transparent);
+        auto& host=model_.ui.surfaces.back();
+        host.parent="root";
+        // The panel clips child cards to its bounds. The explicit ScrollBar
+        // below provides the only scroll indicator for this viewport.
+        host.scroll_view=true;
+        if (view.maximum>0) {
+            auto& bar=ScrollBar({.label=std::move(name),.maximum=view.maximum,.value=view.offset,
+                .viewport=height/row_height,.length=height}).append(model_,"root",view.key);
+            bar.area=WidgetArea::absolute;
+            bar.bounds={bar_left,view.bounds.top,box.right,view.bounds.bottom};
+        }
+        return static_cast<float>(view.offset)*row_height;
+    }
     Widget& add(std::string key, WidgetKind kind, std::wstring label, float x,float y,float w,float h, std::string surface="root") {
         Widget item;
         item.key = key;
@@ -1736,19 +1773,16 @@ private:
         options.enabled=!busy_;
         return options;
     }
-    // Sections are a clickable header card followed by one SettingsCard per row.
-    // The header is composed here instead of with SettingsExpander: the expander
-    // header paints a stray vertical accent segment at its trailing edge.
     float settings_group_height(const SettingsGroup& group,float width) const {
         float height=SettingsCard(settings_header_options(group)).layout(width).height;
         if (expanded_settings_.value(group.id,false))
             for (const auto& row:group.rows) height+=SettingsCard(settings_row_options(row)).layout(width).height;
         return height;
     }
-    float settings_group(const SettingsGroup& group,float x,float y,float width) {
+    void settings_group(const SettingsGroup& group,float y,float width) {
         const SettingsCard header(settings_header_options(group));
         const auto header_height=header.layout(width).height;
-        header.append(model_,"settings.viewport","settings."+group.id+".header",x,y+title_bar_.height(),width);
+        header.append(model_,"settings.viewport","settings."+group.id+".header",0,y,width);
         float top=y+header_height;
         if (expanded_settings_.value(group.id,false)) {
             std::size_t index=0;
@@ -1756,12 +1790,11 @@ private:
                 const SettingsCard card(settings_row_options(row));
                 const auto height=card.layout(width).height;
                 const auto placement=card.append(model_,"settings.viewport",
-                    "settings."+group.id+"."+std::to_string(index++),x,top+title_bar_.height(),width);
+                    "settings."+group.id+"."+std::to_string(index++),0,top,width);
                 if (row.build && !placement.content_surface.empty()) row.build(placement.content_surface);
                 top+=height;
             }
         }
-        return top-y;
     }
     std::vector<SettingsGroup> settings_groups() {
         fields_["appearance.theme"]=widen(appearance_.theme);
@@ -1837,16 +1870,10 @@ private:
     }
     void connection_page(float x,float right,float h) {
         const float width=right-x;
-        const float about_width=std::clamp(width*.30f,158.f,310.f);
-        const float column_right=right-about_width-14;
-        // The scroll-bar gutter is reserved even while the list fits, so the
-        // cards keep one width and the layout never jumps when it becomes
-        // scrollable.
-        const float settings_right=column_right-16.f;
-        const float settings_width=settings_right-x;
-        const float viewport_top=settings_top;
-        const float viewport_bottom=std::max(viewport_top+1,h-29);
-        const float viewport_height=viewport_bottom-viewport_top;
+        const bool side_by_side=width>=810;
+        const float about_width=side_by_side?std::min(width*.30f,310.f):width-list_gutter;
+        const float column_right=side_by_side?right-about_width-14:right;
+        const float settings_width=column_right-x-list_gutter;
         const auto groups=settings_groups();
         std::vector<float> heights;
         float extent=0;
@@ -1855,46 +1882,33 @@ private:
             heights.push_back(height);
             extent+=height+8;
         }
-        auto& view=viewport(List::settings);
-        view.bounds={x,viewport_top+title_bar_.height(),column_right,viewport_bottom+title_bar_.height()};
-        view.maximum=std::max(0.f,extent-viewport_height)/row_height;
-        view.offset=std::clamp(view.offset,0.0,view.maximum);
-        // The sections are child surfaces, so the list applies the offset to
-        // their positions instead of relying on a surface scroll.
-        const float scroll=static_cast<float>(view.offset)*row_height;
-        // The clip extends past the cards: a card that ends exactly on the clip edge
-        // has its right border and shadow cut into a hard vertical line.
-        panel("settings.viewport",{x,viewport_top,settings_right+12,viewport_bottom},SurfaceVisual::transparent);
-        model_.ui.surfaces.back().kind=SurfaceKind::page;
-        if (view.maximum>0) {
-            auto& bar=ScrollBar({.label=L"滚动设置",.maximum=view.maximum,.value=view.offset,
-                .viewport=viewport_height/row_height,.length=viewport_height}).append(model_,"root",view.key);
-            bar.area=WidgetArea::absolute;
-            bar.bounds={settings_right+2,viewport_top,settings_right+18,viewport_bottom};
-        }
-        const bool narrow=settings_width<640;
-        float y=viewport_top;
+        constexpr float about_height=186;
+        const float scroll=clipped_list(List::settings,"settings.viewport",{x,settings_top,column_right,h-29},
+            extent+(side_by_side?0.f:about_height+8),L"滚动设置");
+        float y=-scroll;
         for (std::size_t index=0;index<groups.size();++index) {
-            settings_group(groups[index],x,y-scroll,settings_right-x);
+            settings_group(groups[index],y,settings_width);
             y+=heights[index]+8;
         }
-        if (narrow) label_in(L"窗口较窄时，设置卡片会把控件换行显示。",16,extent+16,
-            std::max(80.f,settings_right-x-32),12,"settings.viewport",ColorToken::text_tertiary);
-
-        const float about_left=right-about_width;
+        const float about_left=side_by_side?right-about_width:0;
+        const float about_top=side_by_side?settings_top+title_bar_.height():y;
+        model_.ui.surfaces.push_back({.key="about",.kind=SurfaceKind::panel,
+            .header_height=0,.horizontal_padding=0,.bottom_padding=0,.visual=SurfaceVisual::card,
+            .bounds={about_left,about_top,about_left+about_width,about_top+about_height},
+            .parent=side_by_side?"root":"settings.viewport"});
         const float text_width=about_width-36;
-        const bool narrow_about=about_width<205.f;
-        const float description_height=narrow_about?144.f:84.f;
-        panel("about",{about_left,64,right,224+description_height+12});
         if (logo_ && logo_->status()==ImageStatus::ready) {
-            auto& image=add("about.logo",WidgetKind::label,L"",about_left+18,84,64,64,"about");
+            auto& image=add_in("about.logo",WidgetKind::label,L"",18,18,64,64,"about");
             Image({.source=logo_,.width=64,.height=64,.description=L"肥鱼重工图标"}).apply(image);
         }
-        label(L"肥鱼重工",about_left+18,162,text_width,20,"about",ColorToken::text_primary,true);
-        label(L"版本 "+widen(FATFISHBOX_VERSION),about_left+18,193,text_width,13,"about",ColorToken::text_secondary);
-        auto& description=add("about.description",WidgetKind::label,L"",about_left+18,224,text_width,description_height,"about");
+        auto& brand=add_in("about.title",WidgetKind::label,L"",96,22,about_width-114,29,"about");
+        TextBlock({.text=L"肥鱼重工",.font_role=FontRole::body_strong,.font_size=20,.wrap=false,.max_lines=1,
+            .width=about_width-114,.height=29}).apply(brand);
+        label_in(L"版本 "+widen(FATFISHBOX_VERSION),96,52,about_width-114,13,"about");
+        const float description_height=about_height-104;
+        auto& description=add_in("about.description",WidgetKind::label,L"",18,94,text_width,description_height,"about");
         TextBlock({.text=L"用于管理 DeepSeek Harness 的账号与模型池，按队列派发会话、跟踪结果和返修，并通过本机 MCP 接入 Agent。",
-            .font_role=FontRole::body,.font_size=13,.wrap=true,.max_lines=narrow_about?8u:5u,.width=text_width,.height=description_height,
+            .font_role=FontRole::body,.font_size=13,.wrap=true,.max_lines=5,.width=text_width,.height=description_height,
             .foreground=ColorToken::text_secondary}).apply(description);
     }
     void connection_fields(float left,float edge,float body,const std::string& surface="root") {
@@ -2014,12 +2028,12 @@ private:
         // component appended into a library-created content panel carries its own
         // caption offset and does not share the slot's hit geometry, so the card
         // would show a switch that cannot be clicked.
-        auto& enable=add_in("schedule.enabled."+model.id,WidgetKind::checkbox,L"",0,0,132,32,surface);
+        auto& enable=add_in("schedule.enabled."+model.id,WidgetKind::checkbox,L"",0,0,66,32,surface);
         CheckBox({.text=L"启用",.state=model.enabled?CheckState::checked:CheckState::unchecked,.enabled=!busy_,
-            .width=132}).apply(enable);
-        auto& choice=add_in("schedule.effort."+model.id,WidgetKind::select,L"",140,0,160,32,surface);
+            .width=66}).apply(enable);
+        auto& choice=add_in("schedule.effort."+model.id,WidgetKind::select,L"",74,0,160,32,surface);
         ComboBox({L"思考强度",model.efforts,model.effort,!busy_,160}).apply(choice);
-        button_in("pool.delete."+model.id,L"删除",308,0,92,false,true,surface);
+        button_in("pool.delete."+model.id,L"删除",242,0,92,false,true,surface);
     }
     void pool_rename_content(const std::string& account,const std::wstring& name,const std::string& surface) {
         const auto key="accountName."+account;
@@ -2044,47 +2058,40 @@ private:
         if (!expanded_accounts_.contains(account.id)) return height;
         height+=SettingsCard(pool_row_options(L"账号名称",L"只修改在本机显示的名称，不影响 DSH",{300,32})).layout(width).height;
         for (const auto& model:account.models)
-            height+=SettingsCard(pool_row_options(model.name,model.description,{400,32})).layout(width).height;
-        height+=SettingsCard(pool_row_options(L"添加模型",L"登记 DSH 目录里还没有的模型 ID",{400,32})).layout(width).height;
+            height+=SettingsCard(pool_row_options(model.name,model.description,{334,32})).layout(width).height;
+        height+=SettingsCard(pool_row_options(L"添加模型",L"登记 DSH 目录里还没有的模型 ID",{300,32})).layout(width).height;
         return height;
     }
-    // Appends one account block and returns the rows that were actually added, so
-    // the caller only spends content-builders on cards that exist.
-    float pool_account(const PoolAccount& account,float x,float y,float width) {
+    void pool_account(const PoolAccount& account,float y,float width) {
         const auto header=SettingsCard(pool_header_options(account));
         const auto header_height=header.layout(width).height;
         const auto header_placement=header.append(model_,"pools.viewport","account."+account.id+".header",
-            x,y+title_bar_.height(),width);
+            0,y,width);
         if (!header_placement.content_surface.empty())
             button_in("account.delete."+account.id,L"删除账号",0,0,104,false,true,header_placement.content_surface);
         float top=y+header_height;
-        if (!expanded_accounts_.contains(account.id)) return header_height;
+        if (!expanded_accounts_.contains(account.id)) return;
         std::size_t serial=0;
         const auto row=[&](std::wstring title,std::wstring description,Size content,
                            const std::function<void(const std::string&)>& build) {
             const SettingsCard card(pool_row_options(std::move(title),std::move(description),content));
             const auto height=card.layout(width).height;
             const auto placement=card.append(model_,"pools.viewport",
-                "account."+account.id+".row."+std::to_string(serial++),x,top+title_bar_.height(),width);
+                "account."+account.id+".row."+std::to_string(serial++),0,top,width);
             if (build && !placement.content_surface.empty()) build(placement.content_surface);
             top+=height;
         };
         row(L"账号名称",L"只修改在本机显示的名称，不影响 DSH",{300,32},
             [this,id=account.id,name=account.name](const std::string& surface) {pool_rename_content(id,name,surface);});
         for (const auto& model:account.models)
-            row(model.name,model.description,{400,32},
+            row(model.name,model.description,{334,32},
                 [this,&model](const std::string& surface) {pool_model_content(model,surface);});
-        row(L"添加模型",L"登记 DSH 目录里还没有的模型 ID",{400,32},
+        row(L"添加模型",L"登记 DSH 目录里还没有的模型 ID",{300,32},
             [this,id=account.id](const std::string& surface) {pool_add_content(id,surface);});
-        return top-y;
     }
     void pools_section(float x,float top,float right,float bottom) {
         const auto accounts=pool_accounts();
-        auto& view=viewport(List::all_pools);
-        // The scroll-bar gutter is reserved even while the list fits, so the cards
-        // keep one width and the layout never jumps when it becomes scrollable.
-        const float edge=right-18.f;
-        const float width=edge-x;
+        const float width=right-x-list_gutter;
         std::vector<float> heights;
         float extent=0;
         for (const auto& account:accounts) {
@@ -2092,24 +2099,9 @@ private:
             heights.push_back(height);
             extent+=height+10;
         }
-        view.bounds={x,top+title_bar_.height(),right,bottom+title_bar_.height()};
-        view.maximum=std::max(0.f,extent-(bottom-top))/row_height;
-        view.offset=std::clamp(view.offset,0.0,view.maximum);
-        // The account cards are child surfaces, so the list applies the offset to
-        // their positions instead of relying on a surface scroll.
-        const float scroll=float(view.offset)*row_height;
-        // The clip extends past the cards for the same reason as the settings list.
-        panel("pools.viewport",{x,top,edge+12,bottom},SurfaceVisual::transparent);
-        model_.ui.surfaces.back().kind=SurfaceKind::page;
-        if (view.maximum>0) {
-            auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,
-                .viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
-            bar.area=WidgetArea::absolute;
-            bar.bounds={edge+2,top,edge+18,bottom};
-        }
-        float y=0;
+        float y=-clipped_list(List::all_pools,"pools.viewport",{x,top,right,bottom},extent,L"滚动账号与模型");
         for (std::size_t index=0;index<accounts.size();++index) {
-            pool_account(accounts[index],x,top+title_bar_.height()+y-scroll,width);
+            pool_account(accounts[index],y,width);
             y+=heights[index]+10;
         }
         if (accounts.empty())
@@ -2145,8 +2137,8 @@ private:
             L" 个模型 · "+std::to_wstring(enabled)+L" 个已启用";
         if (retired) summary+=L" · "+std::to_wstring(retired)+L" 个已下架";
         if (enabled_models_only_) summary+=L" · 仅显示已启用";
-        label(summary,x,106,width-320,12,"root",ColorToken::text_secondary);
-        pools_section(x,128,right,h-30);
+        label(summary,x,105,width,12,"root",ColorToken::text_secondary);
+        pools_section(x,134,right,h-30);
     }
     void onboarding_page(float x,float right,float h) {
         const float width=right-x;
@@ -2156,18 +2148,8 @@ private:
         }
         const float bottom=h-85;
         if (wizard_step_==0) {
-            auto& view=viewport(List::settings);const float top=104;
-            view.bounds={x,top+title_bar_.height(),right,bottom+title_bar_.height()};
-            view.maximum=std::max(0.f,366.f-(bottom-top))/row_height;view.offset=std::clamp(view.offset,0.0,view.maximum);
-            const float edge=right-(view.maximum>0?18.f:0.f);
-            panel("wizard.connection",{x,top,edge,bottom},SurfaceVisual::transparent);
-            auto& host=model_.ui.surfaces.back();host.parent="root";host.scroll=float(view.offset)*row_height;
-            const auto first=model_.ui.widgets.size();connection_fields(x+16,edge-16,top,"wizard.connection");
-            for (std::size_t i=first;i<model_.ui.widgets.size();++i) {auto& r=model_.ui.widgets[i].bounds;r.left-=x;r.right-=x;r.top-=top+title_bar_.height();r.bottom-=top+title_bar_.height();}
-            if (view.maximum>0) {
-                auto& bar=ScrollBar({.label=L"滚动连接设置",.maximum=view.maximum,.value=view.offset,.viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
-                bar.area=WidgetArea::absolute;bar.bounds={right-16,view.bounds.top,right,view.bounds.bottom};
-            }
+            const float scroll=clipped_list(List::settings,"wizard.connection",{x,104,right,bottom},366,L"滚动连接设置");
+            connection_fields(16,width-list_gutter-16,-scroll-title_bar_.height(),"wizard.connection");
         } else if (wizard_step_==1) {
             label(L"打开账号卡片，启用至少一个模型；任务将自动按负载分配。",x,107,width,13,"root",ColorToken::text_secondary);
             pools_section(x,141,right,bottom);
@@ -2216,7 +2198,10 @@ private:
         layout_=WidgetLayout(w,client_height);
         model_.ui.widgets.clear();
         model_.ui.surfaces.clear();
-        for (auto& view:viewports_) view.bounds={};
+        for (auto& view:viewports_) {
+            view.bounds={};
+            view.surface={};
+        }
         panel("root",{0,0,w,client_height},SurfaceVisual::transparent);
         title_bar_.append(model_,w);
         if (logo_ && logo_->status()==ImageStatus::ready) {
@@ -2880,31 +2865,32 @@ int render_offscreen(std::vector<std::wstring> arguments) {
     const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     int result=0;
     try {
-        if (arguments.size()!=2 && arguments.size()!=5 && arguments.size()!=6)
-            throw std::runtime_error("用法：--render-offscreen <settings|sessions|pools|queues|onboarding> <output.png> [width height dpi [light|dark]]");
+        if (arguments.size()!=2 && (arguments.size()<5 || arguments.size()>7))
+            throw std::runtime_error("用法：--render-offscreen <settings|sessions|pools|queues|onboarding> <output.png> [width height dpi [light|dark|system [scrollPercent]]]");
         const auto page=narrow(arguments[0]);
         if (page!="settings" && page!="sessions" && page!="pools" && page!="queues" && page!="onboarding" && page!="onboarding-models" && page!="onboarding-queue" && page!="onboarding-start") throw std::runtime_error("未知离屏页面");
-        const auto number=[&](std::size_t index,UINT maximum) {
+        const auto number=[&](std::size_t index,UINT minimum,UINT maximum) {
             const auto& value=arguments[index];
             std::size_t end{};
             const auto parsed=std::stoul(value,&end);
-            if (end!=value.size() || parsed==0 || parsed>maximum) throw std::runtime_error("离屏尺寸或 DPI 无效");
+            if (end!=value.size() || parsed<minimum || parsed>maximum) throw std::runtime_error("离屏渲染的数值参数无效");
             return static_cast<UINT>(parsed);
         };
-        const auto width=arguments.size()>=5?number(2,8192):1100;
-        const auto height=arguments.size()>=5?number(3,8192):720;
-        const auto dpi=arguments.size()>=5?number(4,768):96;
+        const auto width=arguments.size()>=5?number(2,1,8192):1100;
+        const auto height=arguments.size()>=5?number(3,1,8192):720;
+        const auto dpi=arguments.size()>=5?number(4,1,768):96;
         std::string theme;
-        if (arguments.size()==6) {
+        if (arguments.size()>=6) {
             const auto& value=arguments[5];
             if (value==L"light" || value==L"dark" || value==L"system") theme=narrow(value);
             else throw std::runtime_error("未知离屏主题");
         }
+        const auto scroll=arguments.size()==7?number(6,0,100):0;
         if (width*96<minimum_width*dpi || height*96<minimum_height*dpi)
             throw std::runtime_error("离屏尺寸小于窗口最小尺寸");
         if (FAILED(initialized)) throw std::runtime_error("离屏渲染 COM 初始化失败");
         App app;
-        app.render_offscreen(page,arguments[1],width,height,dpi,theme);
+        app.render_offscreen(page,arguments[1],width,height,dpi,theme,scroll);
     } catch (const std::exception& error) { fatfish::diagnostics::caught();
         fatfish::mcp_diagnostic(error.what());
         result=1;
