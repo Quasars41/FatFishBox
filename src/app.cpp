@@ -1865,11 +1865,12 @@ private:
         // The clip extends past the cards: a card that ends exactly on the clip edge
         // has its right border and shadow cut into a hard vertical line.
         panel("settings.viewport",{x,viewport_top,settings_right+12,viewport_bottom},SurfaceVisual::transparent);
+        model_.ui.surfaces.back().kind=SurfaceKind::page;
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动设置",.maximum=view.maximum,.value=view.offset,
                 .viewport=viewport_height/row_height,.length=viewport_height}).append(model_,"root",view.key);
             bar.area=WidgetArea::absolute;
-            bar.bounds={settings_right+8,viewport_top,settings_right+24,viewport_bottom};
+            bar.bounds={settings_right+2,viewport_top,settings_right+18,viewport_bottom};
         }
         const bool narrow=settings_width<640;
         float y=viewport_top;
@@ -2099,11 +2100,12 @@ private:
         const float scroll=float(view.offset)*row_height;
         // The clip extends past the cards for the same reason as the settings list.
         panel("pools.viewport",{x,top,edge+12,bottom},SurfaceVisual::transparent);
+        model_.ui.surfaces.back().kind=SurfaceKind::page;
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,
                 .viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
             bar.area=WidgetArea::absolute;
-            bar.bounds={edge+8,top,edge+24,bottom};
+            bar.bounds={edge+2,top,edge+18,bottom};
         }
         float y=0;
         for (std::size_t index=0;index<accounts.size();++index) {
