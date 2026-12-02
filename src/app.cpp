@@ -581,6 +581,10 @@ public:
                 return true;
             }
         }
+        if (SettingsCard::clickable(*box) && (pressed==VK_RETURN || pressed==VK_SPACE)) {
+            click(model_.focused);
+            return true;
+        }
         if ((Expander::is_header(*box) || SettingsExpander::is_header(*box)) &&
             (pressed==VK_RETURN || pressed==VK_SPACE)) {
             click(model_.focused);
@@ -1714,35 +1718,50 @@ private:
         auto& item=add_in(key,WidgetKind::select,L"",x,y,w,32,surface);
         ComboBox({L"",std::move(options),fields_[key],!busy_,w}).apply(item);
     }
-    SettingsExpanderOptions settings_options(const SettingsGroup& group) const {
-        SettingsExpanderOptions options;
-        options.header.header=group.title;
-        options.header.description=group.description;
-        options.header.header_icon=group.icon;
-        options.expanded=expanded_settings_.value(group.id,false);
+    SettingsCardOptions settings_header_options(const SettingsGroup& group) const {
+        SettingsCardOptions options;
+        options.header=group.title;
+        options.description=group.description;
+        options.header_icon=group.icon;
+        options.click_enabled=true;
         options.enabled=!busy_;
-        for (const auto& row:group.rows) {
-            SettingsExpanderItem item;
-            item.card.header=row.header;
-            item.card.description=row.description;
-            item.card.content=row.content;
-            options.items.push_back(std::move(item));
-        }
+        options.action_icon=expanded_settings_.value(group.id,false)?L"\uE70E":L"\uE70D";
         return options;
     }
-    // One Community Toolkit SettingsExpander section: the header opens the
-    // section and every row is a SettingsCard whose content slot hosts the
-    // caller's controls. Returns the section height in DIP.
-    float settings_group(const SettingsGroup& group,float x,float y,float width) {
-        const auto options=settings_options(group);
-        const SettingsExpander expander(options);
-        const auto height=expander.layout(width).height;
-        const auto placement=expander.append(model_,"settings.viewport","settings."+group.id,x,
-            y+title_bar_.height(),width);
-        if (options.expanded)
-            for (std::size_t i=0;i<group.rows.size() && i<placement.items.size();++i)
-                group.rows[i].build(placement.items[i].content_surface);
+    SettingsCardOptions settings_row_options(const SettingsRow& row) const {
+        SettingsCardOptions options;
+        options.header=row.header;
+        options.description=row.description;
+        options.content=row.content;
+        options.enabled=!busy_;
+        return options;
+    }
+    // Sections are a clickable header card followed by one SettingsCard per row.
+    // The header is composed here instead of with SettingsExpander: the expander
+    // header paints a stray vertical accent segment at its trailing edge.
+    float settings_group_height(const SettingsGroup& group,float width) const {
+        float height=SettingsCard(settings_header_options(group)).layout(width).height;
+        if (expanded_settings_.value(group.id,false))
+            for (const auto& row:group.rows) height+=SettingsCard(settings_row_options(row)).layout(width).height;
         return height;
+    }
+    float settings_group(const SettingsGroup& group,float x,float y,float width) {
+        const SettingsCard header(settings_header_options(group));
+        const auto header_height=header.layout(width).height;
+        header.append(model_,"settings.viewport","settings."+group.id+".header",x,y+title_bar_.height(),width);
+        float top=y+header_height;
+        if (expanded_settings_.value(group.id,false)) {
+            std::size_t index=0;
+            for (const auto& row:group.rows) {
+                const SettingsCard card(settings_row_options(row));
+                const auto height=card.layout(width).height;
+                const auto placement=card.append(model_,"settings.viewport",
+                    "settings."+group.id+"."+std::to_string(index++),x,top+title_bar_.height(),width);
+                if (row.build && !placement.content_surface.empty()) row.build(placement.content_surface);
+                top+=height;
+            }
+        }
+        return top-y;
     }
     std::vector<SettingsGroup> settings_groups() {
         fields_["appearance.theme"]=widen(appearance_.theme);
@@ -1832,8 +1851,7 @@ private:
         std::vector<float> heights;
         float extent=0;
         for (const auto& group:groups) {
-            const SettingsExpander expander(settings_options(group));
-            const auto height=expander.layout(settings_width).height;
+            const auto height=settings_group_height(group,settings_width);
             heights.push_back(height);
             extent+=height+8;
         }
@@ -1844,12 +1862,14 @@ private:
         // The sections are child surfaces, so the list applies the offset to
         // their positions instead of relying on a surface scroll.
         const float scroll=static_cast<float>(view.offset)*row_height;
-        panel("settings.viewport",{x,viewport_top,settings_right,viewport_bottom},SurfaceVisual::transparent);
+        // The clip extends past the cards: a card that ends exactly on the clip edge
+        // has its right border and shadow cut into a hard vertical line.
+        panel("settings.viewport",{x,viewport_top,settings_right+12,viewport_bottom},SurfaceVisual::transparent);
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动设置",.maximum=view.maximum,.value=view.offset,
                 .viewport=viewport_height/row_height,.length=viewport_height}).append(model_,"root",view.key);
             bar.area=WidgetArea::absolute;
-            bar.bounds={settings_right+2,view.bounds.top,column_right-2,view.bounds.bottom};
+            bar.bounds={settings_right+8,viewport_top,settings_right+24,viewport_bottom};
         }
         const bool narrow=settings_width<640;
         float y=viewport_top;
@@ -1859,6 +1879,7 @@ private:
         }
         if (narrow) label_in(L"窗口较窄时，设置卡片会把控件换行显示。",16,extent+16,
             std::max(80.f,settings_right-x-32),12,"settings.viewport",ColorToken::text_tertiary);
+
         const float about_left=right-about_width;
         const float text_width=about_width-36;
         const bool narrow_about=about_width<205.f;
@@ -1968,31 +1989,23 @@ private:
         }
         return accounts;
     }
-    SettingsExpanderOptions pool_options(const PoolAccount& account) const {
-        SettingsExpanderOptions options;
-        options.header.header=account.name;
-        options.header.description=account.summary;
-        options.header.header_icon=L"\uE716";
-        options.header.content={104,32};
-        options.expanded=expanded_accounts_.contains(account.id);
+    SettingsCardOptions pool_header_options(const PoolAccount& account) const {
+        SettingsCardOptions options;
+        options.header=account.name;
+        options.description=account.summary;
+        options.header_icon=L"\uE716";
+        options.content={104,32};
+        options.click_enabled=true;
         options.enabled=!busy_;
-        SettingsExpanderItem rename;
-        rename.card.header=L"账号名称";
-        rename.card.description=L"只修改在本机显示的名称，不影响 DSH";
-        rename.card.content={300,32};
-        options.items.push_back(std::move(rename));
-        for (const auto& model:account.models) {
-            SettingsExpanderItem item;
-            item.card.header=model.name;
-            item.card.description=model.description;
-            item.card.content={400,32};
-            options.items.push_back(std::move(item));
-        }
-        SettingsExpanderItem add;
-        add.card.header=L"添加模型";
-        add.card.description=L"登记 DSH 目录里还没有的模型 ID";
-        add.card.content={320,32};
-        options.items.push_back(std::move(add));
+        options.action_icon=expanded_accounts_.contains(account.id)?L"\uE70E":L"\uE70D";
+        return options;
+    }
+    SettingsCardOptions pool_row_options(std::wstring header,std::wstring description,Size content) const {
+        SettingsCardOptions options;
+        options.header=std::move(header);
+        options.description=std::move(description);
+        options.content=content;
+        options.enabled=!busy_;
         return options;
     }
     void pool_model_content(const PoolModel& model,const std::string& surface) {
@@ -2023,59 +2036,84 @@ private:
         TextBox(TextBoxOptions{.text=fields_[key],.enabled=!busy_}).apply(box);
         button_in("account.add."+account,L"添加",204,0,96,false,true,surface);
     }
+    // Height of one account block: header card plus, when expanded, the rename,
+    // model and add-model cards.
+    float pool_account_height(const PoolAccount& account,float width) const {
+        float height=SettingsCard(pool_header_options(account)).layout(width).height;
+        if (!expanded_accounts_.contains(account.id)) return height;
+        height+=SettingsCard(pool_row_options(L"账号名称",L"只修改在本机显示的名称，不影响 DSH",{300,32})).layout(width).height;
+        for (const auto& model:account.models)
+            height+=SettingsCard(pool_row_options(model.name,model.description,{400,32})).layout(width).height;
+        height+=SettingsCard(pool_row_options(L"添加模型",L"登记 DSH 目录里还没有的模型 ID",{400,32})).layout(width).height;
+        return height;
+    }
+    // Appends one account block and returns the rows that were actually added, so
+    // the caller only spends content-builders on cards that exist.
+    float pool_account(const PoolAccount& account,float x,float y,float width) {
+        const auto header=SettingsCard(pool_header_options(account));
+        const auto header_height=header.layout(width).height;
+        const auto header_placement=header.append(model_,"pools.viewport","account."+account.id+".header",
+            x,y+title_bar_.height(),width);
+        if (!header_placement.content_surface.empty())
+            button_in("account.delete."+account.id,L"删除账号",0,0,104,false,true,header_placement.content_surface);
+        float top=y+header_height;
+        if (!expanded_accounts_.contains(account.id)) return header_height;
+        std::size_t serial=0;
+        const auto row=[&](std::wstring title,std::wstring description,Size content,
+                           const std::function<void(const std::string&)>& build) {
+            const SettingsCard card(pool_row_options(std::move(title),std::move(description),content));
+            const auto height=card.layout(width).height;
+            const auto placement=card.append(model_,"pools.viewport",
+                "account."+account.id+".row."+std::to_string(serial++),x,top+title_bar_.height(),width);
+            if (build && !placement.content_surface.empty()) build(placement.content_surface);
+            top+=height;
+        };
+        row(L"账号名称",L"只修改在本机显示的名称，不影响 DSH",{300,32},
+            [this,id=account.id,name=account.name](const std::string& surface) {pool_rename_content(id,name,surface);});
+        for (const auto& model:account.models)
+            row(model.name,model.description,{400,32},
+                [this,&model](const std::string& surface) {pool_model_content(model,surface);});
+        row(L"添加模型",L"登记 DSH 目录里还没有的模型 ID",{400,32},
+            [this,id=account.id](const std::string& surface) {pool_add_content(id,surface);});
+        return top-y;
+    }
     void pools_section(float x,float top,float right,float bottom) {
         const auto accounts=pool_accounts();
         auto& view=viewport(List::all_pools);
-        // The scroll-bar gutter is reserved even while the list fits, so the
-        // cards keep one width and the layout never jumps when it becomes
-        // scrollable. The cards must also stay strictly inside the clipping
-        // viewport, or their right border is cut by the clip.
+        // The scroll-bar gutter is reserved even while the list fits, so the cards
+        // keep one width and the layout never jumps when it becomes scrollable.
         const float edge=right-18.f;
         const float width=edge-x;
-        std::vector<SettingsExpanderOptions> options;
         std::vector<float> heights;
         float extent=0;
         for (const auto& account:accounts) {
-            options.push_back(pool_options(account));
-            const SettingsExpander expander(options.back());
-            const auto height=expander.layout(width).height;
+            const auto height=pool_account_height(account,width);
             heights.push_back(height);
             extent+=height+10;
         }
         view.bounds={x,top+title_bar_.height(),right,bottom+title_bar_.height()};
         view.maximum=std::max(0.f,extent-(bottom-top))/row_height;
         view.offset=std::clamp(view.offset,0.0,view.maximum);
-        // The account cards are appended as child surfaces, and a surface scroll
-        // only moves the widgets placed directly on that surface. The list
-        // therefore offsets the card positions itself, so painting, hit testing
-        // and the scroll bar stay in step.
+        // The account cards are child surfaces, so the list applies the offset to
+        // their positions instead of relying on a surface scroll.
         const float scroll=float(view.offset)*row_height;
-        panel("pools.viewport",{x,top,edge,bottom},SurfaceVisual::transparent);
+        // The clip extends past the cards for the same reason as the settings list.
+        panel("pools.viewport",{x,top,edge+12,bottom},SurfaceVisual::transparent);
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,
                 .viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
-            bar.area=WidgetArea::absolute;bar.bounds={edge+2,view.bounds.top,right-2,view.bounds.bottom};
+            bar.area=WidgetArea::absolute;
+            bar.bounds={edge+8,top,edge+24,bottom};
         }
         float y=0;
         for (std::size_t index=0;index<accounts.size();++index) {
-            const auto& account=accounts[index];
-            const SettingsExpander expander(options[index]);
-            const auto placement=expander.append(model_,"pools.viewport","account."+account.id,x,
-                top+title_bar_.height()+y-scroll,width);
-            button_in("account.delete."+account.id,L"删除账号",0,0,104,false,true,placement.header_content_surface);
-            if (options[index].expanded) {
-                if (!placement.items.empty())
-                    pool_rename_content(account.id,account.name,placement.items.front().content_surface);
-                for (std::size_t i=0;i<account.models.size() && i+1<placement.items.size();++i)
-                    pool_model_content(account.models[i],placement.items[i+1].content_surface);
-                if (placement.items.size()>account.models.size()+1)
-                    pool_add_content(account.id,placement.items[account.models.size()+1].content_surface);
-            }
+            pool_account(accounts[index],x,top+title_bar_.height()+y-scroll,width);
             y+=heights[index]+10;
         }
         if (accounts.empty())
             label_in(enabled_models_only_?L"暂无已启用模型，切换到「全部」后再启用。" :
                 L"还没有账号。连接 DSH 后点击「从 DSH 导入模型」。",16,18,width-32,13,"pools.viewport");
+
     }
     void pools_page(float x,float right,float h) {
         const float width=right-x;
@@ -2126,7 +2164,7 @@ private:
             for (std::size_t i=first;i<model_.ui.widgets.size();++i) {auto& r=model_.ui.widgets[i].bounds;r.left-=x;r.right-=x;r.top-=top+title_bar_.height();r.bottom-=top+title_bar_.height();}
             if (view.maximum>0) {
                 auto& bar=ScrollBar({.label=L"滚动连接设置",.maximum=view.maximum,.value=view.offset,.viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
-                bar.area=WidgetArea::absolute;bar.bounds={right-14,view.bounds.top,right,view.bounds.bottom};
+                bar.area=WidgetArea::absolute;bar.bounds={right-16,view.bounds.top,right,view.bounds.bottom};
             }
         } else if (wizard_step_==1) {
             label(L"打开账号卡片，启用至少一个模型；任务将自动按负载分配。",x,107,width,13,"root",ColorToken::text_secondary);
@@ -2403,6 +2441,29 @@ private:
         if (!interactive(w)) return;
         if (w->kind==WidgetKind::tab && completed_tabs_.invoke(model_,control)) {
             redraw();
+            return;
+        }
+        if (SettingsCard::is_card(*w) && SettingsCard::clickable(*w)) {
+            const auto key=std::string_view(w->key);
+            const auto section_of=[&](std::string_view prefix) {
+                return std::string(key.substr(prefix.size(),key.size()-prefix.size()-std::string_view(".header").size()));
+            };
+            if (key.starts_with("account.") && key.ends_with(".header")) {
+                const auto id=section_of("account.");
+                if (!expanded_accounts_.erase(id)) expanded_accounts_.insert(id);
+                redraw();
+            } else if (key.starts_with("settings.") && key.ends_with(".header")) {
+                const auto id=section_of("settings.");
+                const bool expanding=!expanded_settings_.value(id,false);
+                try {
+                    expanded_settings_=cluster_.invoke("cluster_desktop_settings_expanders",
+                        {{"section",id},{"expanded",expanding}});
+                } catch (const std::exception& error) { fatfish::diagnostics::caught();
+                    notice_=L"展开状态保存失败 · "+widen(error.what());
+                    notice_severity_=InfoBarSeverity::error;
+                }
+                redraw();
+            }
             return;
         }
         if (SettingsExpander::is_header(*w)) {
