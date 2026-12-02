@@ -64,6 +64,7 @@ constexpr UINT dialog_action = WM_APP + 6;
 constexpr UINT tray_icon_id = 1;
 constexpr UINT_PTR usage_timer = 1;
 constexpr UINT_PTR sessions_timer = 2;
+constexpr UINT_PTR notice_timer = 3;
 constexpr UINT sessions_interval_ms = 5000;
 constexpr int minimum_width=740, minimum_height=520;
 constexpr float row_height=34;
@@ -753,6 +754,14 @@ public:
         dialog_result_=nullptr;
         redraw();
     }
+    // The toast expired: clear it and repaint without it.
+    void expire_notice() {
+        KillTimer(window,notice_timer);
+        notice_armed_.clear();
+        if (notice_.empty()) return;
+        notice_.clear();
+        redraw();
+    }
     void run_pending_action() {
         auto action=std::move(pending_action_);
         pending_action_=nullptr;
@@ -843,7 +852,7 @@ private:
     bool usage_busy_=false;
     std::optional<Json> result_;
     std::function<void(Json)> callback_;
-    std::wstring notice_, error_, output_;
+    std::wstring notice_, error_, output_, notice_armed_;
     InfoBarSeverity notice_severity_=InfoBarSeverity::informational;
     wchar_t surrogate_{};
     bool result_loaded_=false,result_loading_=false;
@@ -1429,15 +1438,26 @@ private:
         TextBlock({.text=std::move(text),.font_role=FontRole::body,.font_size=size,.wrap=false,.max_lines=1,
             .width=w,.height=h,.foreground=color}).apply(item);
     }
-    // Page-level InfoBar for the current notice. Returns the vertical space it
-    // occupies, so the page can push its content below the banner.
-    float notice_bar(const std::string& key,float y,float width) {
-        if (notice_.empty() || width<120) return 0;
+    // A compact notice toast in the bottom-right corner of the content area. It
+    // overlays the page instead of pushing it down, can be closed, and expires on
+    // its own, so a transient message never reflows the layout it reports about.
+    void notice_toast(float x,float right,float page_height) {
+        if (notice_.empty() || right-x<240) return;
+        const float width=std::min(420.f,right-x);
         InfoBar bar({.title=L"",.message=notice_,.severity=notice_severity_,.is_open=true,.closable=true,
             .icon=true,.close_label=L"关闭"});
-        // Root-surface components use client coordinates; page coordinates start
-        // below the custom caption.
-        return bar.append(model_,"root",key,width,y+title_bar_.height())+8;
+        const float bar_height=std::max(44.f,bar.layout(width).height);
+        const float height=bar_height+16;
+        const float client_height=page_height+title_bar_.height();
+        const float top=std::max(title_bar_.height()+8.f,client_height-height-16.f);
+        Surface surface;
+        surface.key="notice.toast";
+        surface.kind=SurfaceKind::panel;
+        surface.visual=SurfaceVisual::flyout;
+        surface.bounds={right-width,top,right,top+height};
+        surface.header_height=surface.horizontal_padding=surface.bottom_padding=0;
+        model_.ui.surfaces.push_back(std::move(surface));
+        bar.append(model_,"notice.toast","notice.toast",width-8,8);
     }
     void label(std::wstring text,float x,float y,float w,float size=14,std::string surface="root",
                ColorToken color=ColorToken::text_primary,bool strong=false) {
@@ -1800,9 +1820,12 @@ private:
         const float width=right-x;
         const float about_width=std::clamp(width*.30f,158.f,310.f);
         const float column_right=right-about_width-14;
-        const float settings_width=column_right-x;
-        const float banner=notice_bar("notice.settings",settings_top,column_right-x);
-        const float viewport_top=settings_top+banner;
+        // The scroll-bar gutter is reserved even while the list fits, so the
+        // cards keep one width and the layout never jumps when it becomes
+        // scrollable.
+        const float settings_right=column_right-16.f;
+        const float settings_width=settings_right-x;
+        const float viewport_top=settings_top;
         const float viewport_bottom=std::max(viewport_top+1,h-29);
         const float viewport_height=viewport_bottom-viewport_top;
         const auto groups=settings_groups();
@@ -1821,13 +1844,12 @@ private:
         // The sections are child surfaces, so the list applies the offset to
         // their positions instead of relying on a surface scroll.
         const float scroll=static_cast<float>(view.offset)*row_height;
-        const float settings_right=column_right-(view.maximum>0?16.f:0.f);
         panel("settings.viewport",{x,viewport_top,settings_right,viewport_bottom},SurfaceVisual::transparent);
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动设置",.maximum=view.maximum,.value=view.offset,
                 .viewport=viewport_height/row_height,.length=viewport_height}).append(model_,"root",view.key);
             bar.area=WidgetArea::absolute;
-            bar.bounds={column_right-14,view.bounds.top,column_right,view.bounds.bottom};
+            bar.bounds={settings_right+2,view.bounds.top,column_right-2,view.bounds.bottom};
         }
         const bool narrow=settings_width<640;
         float y=viewport_top;
@@ -2004,7 +2026,12 @@ private:
     void pools_section(float x,float top,float right,float bottom) {
         const auto accounts=pool_accounts();
         auto& view=viewport(List::all_pools);
-        const float width=right-x;
+        // The scroll-bar gutter is reserved even while the list fits, so the
+        // cards keep one width and the layout never jumps when it becomes
+        // scrollable. The cards must also stay strictly inside the clipping
+        // viewport, or their right border is cut by the clip.
+        const float edge=right-18.f;
+        const float width=edge-x;
         std::vector<SettingsExpanderOptions> options;
         std::vector<float> heights;
         float extent=0;
@@ -2023,12 +2050,11 @@ private:
         // therefore offsets the card positions itself, so painting, hit testing
         // and the scroll bar stay in step.
         const float scroll=float(view.offset)*row_height;
-        const float edge=right-(view.maximum>0?18.f:0.f);
         panel("pools.viewport",{x,top,edge,bottom},SurfaceVisual::transparent);
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,
                 .viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
-            bar.area=WidgetArea::absolute;bar.bounds={right-14,view.bounds.top,right,view.bounds.bottom};
+            bar.area=WidgetArea::absolute;bar.bounds={edge+2,view.bounds.top,right-2,view.bounds.bottom};
         }
         float y=0;
         for (std::size_t index=0;index<accounts.size();++index) {
@@ -2079,9 +2105,8 @@ private:
             L" 个模型 · "+std::to_wstring(enabled)+L" 个已启用";
         if (retired) summary+=L" · "+std::to_wstring(retired)+L" 个已下架";
         if (enabled_models_only_) summary+=L" · 仅显示已启用";
-        const float banner=notice_bar("notice.pools",104,width);
-        label(summary,x,106+banner,width-320,12,"root",ColorToken::text_secondary);
-        pools_section(x,128+banner,right,h-30);
+        label(summary,x,106,width-320,12,"root",ColorToken::text_secondary);
+        pools_section(x,128,right,h-30);
     }
     void onboarding_page(float x,float right,float h) {
         const float width=right-x;
@@ -2187,9 +2212,7 @@ private:
         auto& mcp_status=add("copy_mcp",WidgetKind::button,L"",std::max(210.f,w-438),-title_bar_.height(),280,32,"titlebar.titlebar");
         Button({.text=http_?L"MCP · "+widen(http_->url()).substr(7):L"MCP · stdio",.width=280}).apply(mcp_status);
         label(names.at(page_),x,19,width-166,25);
-        // Pages with an InfoBar already show the notice as a banner.
-        if (!notice_.empty() && page_!="pools" && page_!="connection")
-            label(notice_,x,h-24,width,12,"root",ColorToken::text_secondary);
+
         if (page_=="sessions") {
             session_page(x,right,h);
         } else if (page_=="connection") {
@@ -2247,6 +2270,17 @@ private:
             } else label(!can_read_result() && selected_.contains("reviewState")?L"对抗审查通过后可查看开发结果":
                 result_loading_?L"正在读取结果…":result_loaded_?L"当前结果没有可显示的文本":L"尚无可读取的结果",
                 left,result_top+47,inner,13,"result",ColorToken::text_secondary);
+        }
+        notice_toast(x,right,h);
+        if (window) {
+            if (!notice_.empty() && notice_!=notice_armed_) {
+                KillTimer(window,notice_timer);
+                SetTimer(window,notice_timer,4500,nullptr);
+                notice_armed_=notice_;
+            } else if (notice_.empty() && !notice_armed_.empty()) {
+                KillTimer(window,notice_timer);
+                notice_armed_.clear();
+            }
         }
         if (pending_dialog_) {
             auto options=std::exchange(pending_dialog_,std::nullopt);
@@ -2437,16 +2471,28 @@ private:
             return;
         }
         if (w->kind!=WidgetKind::button) return;
+        // The notice toast close button carries its identity on the InfoBar key.
+        if (w->key=="notice.toast.close" || (w->surface=="notice.toast" && w->key.ends_with(".close"))) {
+            notice_.clear();
+            notice_armed_.clear();
+            KillTimer(window,notice_timer);
+            redraw();
+            return;
+        }
         if (w->key=="window.minimize") { ShowWindow(window,SW_MINIMIZE); return; }
         if (w->key=="window.maximize") { ShowWindow(window,IsZoomed(window)?SW_RESTORE:SW_MAXIMIZE); return; }
         if (w->key=="window.close") { PostMessageW(window,WM_CLOSE,0,0); return; }
         if (w->key=="titlebar.pane-toggle") { navigation_open_=!navigation_open_; redraw(); return; }
         if (busy_) return;
         if (auto page=navigation_.item_id(w->key); !page.empty()) { nav(std::move(page)); return; }
-        const auto name=w->action;
+        // Library components set the identity on the key; host widgets also set
+        // the action. Read whichever carries this control's command.
+        const auto name=!w->action.empty()?w->action:w->key;
         try {
-            if (name=="notice.pools.close" || name=="notice.settings.close") {
+            if (name=="notice.toast.close") {
                 notice_.clear();
+                notice_armed_.clear();
+                KillTimer(window,notice_timer);
                 redraw();
                 return;
             }
@@ -2738,6 +2784,7 @@ LRESULT dispatch_window_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case detail_finished: app->receive_detail_result();return 0;
     case dialog_action: app->run_pending_action();return 0;
     case WM_TIMER:
+        if (wp==notice_timer) { app->expire_notice();return 0; }
         if (wp==usage_timer) { app->sync_usage();return 0; }
         if (wp==sessions_timer) { app->refresh_sessions_automatically();return 0; }
         break;
