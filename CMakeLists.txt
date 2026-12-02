@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.26)
-project(FatFishBox VERSION 0.1.20 LANGUAGES CXX RC)
+project(FatFishBox VERSION 0.1.21 LANGUAGES CXX RC)
 
 include(CTest)
 include(FetchContent)

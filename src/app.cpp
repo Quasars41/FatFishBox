@@ -329,8 +329,12 @@ public:
             if (backdrop_capable_) {
                 const int type=system_backdrop_type(appearance_.backdrop);
                 DwmSetWindowAttribute(window,38 /*DWMWA_SYSTEMBACKDROP_TYPE*/,&type,sizeof(type));
-                const LONG edge=backdrop_active_?-1:0;
-                const MARGINS margins{edge,edge,edge,edge};
+                // The window already owns the whole client area: the custom
+                // caption removes the non-client frame, so the system backdrop
+                // only needs the transparent composition surface. Extending the
+                // frame into the client would make DWM paint its own caption and
+                // caption buttons on top of the custom title bar.
+                const MARGINS margins{0,0,0,0};
                 DwmExtendFrameIntoClientArea(window,&margins);
             }
         }
@@ -496,7 +500,7 @@ public:
                 if (WidgetLayout::contains(view.bounds,point.x,point.y)) {
                     UINT lines=3;
                     SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);
-                    const double step=lines==WHEEL_PAGESCROLL?std::max(1.f,(view.bounds.bottom-view.bounds.top)/row_height-2):lines;
+                    const double step=lines==WHEEL_PAGESCROLL?std::max(1.f,(view.bounds.bottom-view.bounds.top)/row_height-2):lines*0.5;
                     move_list(list,view.offset-step*delta/WHEEL_DELTA);
                     break;
                 }
@@ -1814,9 +1818,11 @@ private:
         view.bounds={x,viewport_top+title_bar_.height(),column_right,viewport_bottom+title_bar_.height()};
         view.maximum=std::max(0.f,extent-viewport_height)/row_height;
         view.offset=std::clamp(view.offset,0.0,view.maximum);
+        // The sections are child surfaces, so the list applies the offset to
+        // their positions instead of relying on a surface scroll.
+        const float scroll=static_cast<float>(view.offset)*row_height;
         const float settings_right=column_right-(view.maximum>0?16.f:0.f);
         panel("settings.viewport",{x,viewport_top,settings_right,viewport_bottom},SurfaceVisual::transparent);
-        model_.ui.surfaces.back().scroll=static_cast<float>(view.offset)*row_height;
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动设置",.maximum=view.maximum,.value=view.offset,
                 .viewport=viewport_height/row_height,.length=viewport_height}).append(model_,"root",view.key);
@@ -1826,7 +1832,7 @@ private:
         const bool narrow=settings_width<640;
         float y=viewport_top;
         for (std::size_t index=0;index<groups.size();++index) {
-            settings_group(groups[index],x,y,settings_right-x);
+            settings_group(groups[index],x,y-scroll,settings_right-x);
             y+=heights[index]+8;
         }
         if (narrow) label_in(L"窗口较窄时，设置卡片会把控件换行显示。",16,extent+16,
@@ -2012,9 +2018,13 @@ private:
         view.bounds={x,top+title_bar_.height(),right,bottom+title_bar_.height()};
         view.maximum=std::max(0.f,extent-(bottom-top))/row_height;
         view.offset=std::clamp(view.offset,0.0,view.maximum);
+        // The account cards are appended as child surfaces, and a surface scroll
+        // only moves the widgets placed directly on that surface. The list
+        // therefore offsets the card positions itself, so painting, hit testing
+        // and the scroll bar stay in step.
+        const float scroll=float(view.offset)*row_height;
         const float edge=right-(view.maximum>0?18.f:0.f);
         panel("pools.viewport",{x,top,edge,bottom},SurfaceVisual::transparent);
-        model_.ui.surfaces.back().scroll=float(view.offset)*row_height;
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,
                 .viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
@@ -2025,7 +2035,7 @@ private:
             const auto& account=accounts[index];
             const SettingsExpander expander(options[index]);
             const auto placement=expander.append(model_,"pools.viewport","account."+account.id,x,
-                top+title_bar_.height()+y,width);
+                top+title_bar_.height()+y-scroll,width);
             button_in("account.delete."+account.id,L"删除账号",0,0,104,false,true,placement.header_content_surface);
             if (options[index].expanded) {
                 if (!placement.items.empty())
