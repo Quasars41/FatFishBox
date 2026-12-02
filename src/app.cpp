@@ -9,23 +9,31 @@
 #include "resource.h"
 #include <native_ui/button.h>
 #include <native_ui/combo_box.h>
+#include <native_ui/check_box.h>
+#include <native_ui/content_dialog.h>
 #include <native_ui/expander.h>
 #include <native_ui/image.h>
+#include <native_ui/info_bar.h>
 #include <native_ui/navigation_view.h>
 #include <native_ui/pivot.h>
 #include <native_ui/renderer.h>
 #include <native_ui/scroll_bar.h>
+#include <native_ui/segmented.h>
+#include <native_ui/settings_card.h>
+#include <native_ui/settings_expander.h>
 #include <native_ui/text_block.h>
 #include <native_ui/text_box.h>
 #include <native_ui/theme_resources.h>
 #include <native_ui/title_bar.h>
 #include <native_ui/toggle_switch.h>
+#include <dwmapi.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
+#include <winreg.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -52,6 +60,7 @@ constexpr UINT usage_finished = WM_APP + 2;
 constexpr UINT sessions_finished = WM_APP + 3;
 constexpr UINT detail_finished = WM_APP + 4;
 constexpr UINT tray_notification = WM_APP + 5;
+constexpr UINT dialog_action = WM_APP + 6;
 constexpr UINT tray_icon_id = 1;
 constexpr UINT_PTR usage_timer = 1;
 constexpr UINT_PTR sessions_timer = 2;
@@ -122,6 +131,7 @@ std::wstring local_stamp(std::int64_t milliseconds,const wchar_t* format=L"%m-%d
 std::shared_ptr<const ThemeResources> desktop_theme() {
     auto theme=std::make_shared<ThemeResources>();
     theme->set_accent(Theme::dark,0xffaba9fc);
+    theme->set_accent(Theme::light,0xff5b57d1);
     for (const auto& [token,color]:std::initializer_list<std::pair<ColorToken,ArgbColor>>{
         {ColorToken::app_background,0xff13151d},{ColorToken::app_surface,0xff191c27},
         {ColorToken::app_card,0xff1b1e29},{ColorToken::app_edge,0xff2d3141},
@@ -130,7 +140,49 @@ std::shared_ptr<const ThemeResources> desktop_theme() {
         {ColorToken::control_fill_hover,0xff34394b},{ColorToken::text_secondary,0xffb9bfd1},
         {ColorToken::text_tertiary,0xff929ab2}})
         theme->set_color(Theme::dark,token,color);
+    // The light scheme keeps the same quiet surface hierarchy as the dark one so
+    // switching modes never changes the page geometry.
+    for (const auto& [token,color]:std::initializer_list<std::pair<ColorToken,ArgbColor>>{
+        {ColorToken::app_background,0xfff3f4f8},{ColorToken::app_surface,0xfff8f9fd},
+        {ColorToken::app_card,0xffffffff},{ColorToken::app_edge,0xffdfe2ec},
+        {ColorToken::surface_card,0xffffffff},{ColorToken::surface_card_edge,0xffe1e4ee},
+        {ColorToken::chrome_caption_background,0xfff6f7fb},{ColorToken::control_fill_default,0xffffffff},
+        {ColorToken::control_fill_hover,0xffedeff6},{ColorToken::text_secondary,0xff565c6d},
+        {ColorToken::text_tertiary,0xff767d90}})
+        theme->set_color(Theme::light,token,color);
     return theme;
+}
+
+// Persisted appearance: one color-scheme preference and one window material.
+struct Appearance {
+    std::string theme="system";
+    std::string backdrop="mica";
+};
+Theme resolve_theme(std::string_view mode) {
+    if (mode=="light") return Theme::light;
+    if (mode=="dark") return Theme::dark;
+    DWORD light=1,size=sizeof(light),type{};
+    if (RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",RRF_RT_REG_DWORD,&type,&light,&size)!=ERROR_SUCCESS) return Theme::dark;
+    return light==0?Theme::dark:Theme::light;
+}
+bool system_backdrop_supported() {
+    BOOL composition=FALSE;
+    if (FAILED(DwmIsCompositionEnabled(&composition)) || !composition) return false;
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize=sizeof(info);
+    using VersionQuery=LONG(WINAPI*)(OSVERSIONINFOW*);
+    if (const auto ntdll=GetModuleHandleW(L"ntdll.dll"))
+        if (const auto query=reinterpret_cast<VersionQuery>(GetProcAddress(ntdll,"RtlGetVersion"))) query(&info);
+    if (info.dwMajorVersion>10) return true;
+    return info.dwMajorVersion==10 && info.dwBuildNumber>=22621;
+}
+// DWMSBT_* values behind DWMWA_SYSTEMBACKDROP_TYPE.
+int system_backdrop_type(std::string_view material) {
+    if (material=="mica") return 2;
+    if (material=="mica_alt") return 4;
+    if (material=="acrylic") return 3;
+    return 1;
 }
 
 RECT startup_bounds() {
@@ -177,15 +229,40 @@ public:
         if (worker_.joinable()) worker_.join();
     }
     void initialize_view() {
-        model_.theme = Theme::dark;
-        model_.theme_resources = desktop_theme();
+        theme_resources_=desktop_theme();
+        theme_=resolve_theme(appearance_.theme);
+        model_.theme=theme_;
+        model_.theme_resources=theme_resources_;
         logo_ = embedded_logo();
         completed_tabs_.set_items({{"pending",L"待处理"},{"processed",L"已确认"}});
+        dialog_.set_closed_handler([this](DialogResult result) {
+            auto handler=std::move(dialog_result_);
+            dialog_result_=nullptr;
+            close_prompt_open_=false;
+            if (handler) {
+                pending_action_=[handler=std::move(handler),result] {handler(result);};
+                PostMessageW(window,dialog_action,0,0);
+            }
+            InvalidateRect(window,nullptr,FALSE);
+        });
     }
+    // Called before the window exists: the appearance decides whether the window
+    // is created with the transparent composition surface the system materials need.
+    void prepare(const Json& appearance) {
+        if (const auto theme=appearance.find("theme"); theme!=appearance.end() && theme->is_string())
+            appearance_.theme=theme->get<std::string>();
+        if (const auto backdrop=appearance.find("backdrop"); backdrop!=appearance.end() && backdrop->is_string())
+            appearance_.backdrop=backdrop->get<std::string>();
+        backdrop_capable_=system_backdrop_supported();
+        theme_=resolve_theme(appearance_.theme);
+    }
+    bool uses_transparent_surface() const { return backdrop_capable_; }
     void init() {
         initialize_view();
         renderer_.initialize();
+        if (backdrop_capable_) renderer_.enable_transparent_backdrop();
         renderer_.set_dpi(GetDpiForWindow(window));
+        apply_appearance();
         try {cluster_.migrate_repair_queue();}
         catch (const std::exception& error) { fatfish::diagnostics::caught();notice_=widen(error.what());}
         try {
@@ -209,7 +286,10 @@ public:
         sessions_timer_ready_=SetTimer(window,sessions_timer,sessions_interval_ms,nullptr)!=0;
         refresh_sessions_automatically();
     }
-    void render_offscreen(std::string_view page, const fatfish::fs::path& output, UINT width, UINT height, UINT dpi) {
+    void render_offscreen(std::string_view page, const fatfish::fs::path& output, UINT width, UINT height, UINT dpi,
+                          std::string_view theme={}) {
+        if (theme=="light") appearance_.theme="light";
+        else if (theme=="dark") appearance_.theme="dark";
         initialize_view();
         if (FAILED(renderer_.initialize())) throw std::runtime_error("离屏渲染器初始化失败");
         renderer_.set_dpi(dpi);
@@ -218,6 +298,10 @@ public:
         expanded_settings_={{"general",true},{"dsh",true}};
         close_behavior_=cluster_.invoke("cluster_desktop_close_behavior").at("closeBehavior").get<std::string>();
         fields_["closeBehavior"]=widen(close_behavior_);
+        try {expanded_settings_=cluster_.invoke("cluster_desktop_settings_expanders");}
+        catch (const std::exception&) {fatfish::diagnostics::caught();}
+        // Preview the same capability decision the live window uses.
+        backdrop_capable_=system_backdrop_supported();
         local_snapshot();
         if (!notice_.empty()) throw std::runtime_error(narrow(notice_));
         http_error_=L"离屏预览";
@@ -225,12 +309,42 @@ public:
         const DpiScale scale(dpi);
         build_view(float(scale.dips(width)),float(scale.dips(height)),false);
         std::vector<unsigned char> png;
-        if (FAILED(renderer_.capture_offscreen(width,height,dpi,model_,layout_,Theme::dark,png)))
+        if (FAILED(renderer_.capture_offscreen(width,height,dpi,model_,layout_,theme_,png)))
             throw std::runtime_error("离屏渲染失败");
         std::ofstream file(output,std::ios::binary);
         file.write(reinterpret_cast<const char*>(png.data()),static_cast<std::streamsize>(png.size()));
         file.close();
         if (!file) throw std::runtime_error("无法写入离屏 PNG");
+    }
+    // Applies the persisted appearance to the live window: color scheme, DWM
+    // material and the surface alpha contract of the composition chain.
+    void apply_appearance() {
+        theme_=resolve_theme(appearance_.theme);
+        backdrop_active_=backdrop_capable_ && appearance_.backdrop!="opaque";
+        if (window) {
+            const BOOL dark=theme_==Theme::dark;
+            DwmSetWindowAttribute(window,20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/,&dark,sizeof(dark));
+            const int corner=2 /*DWMWCP_ROUND*/;
+            DwmSetWindowAttribute(window,33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/,&corner,sizeof(corner));
+            if (backdrop_capable_) {
+                const int type=system_backdrop_type(appearance_.backdrop);
+                DwmSetWindowAttribute(window,38 /*DWMWA_SYSTEMBACKDROP_TYPE*/,&type,sizeof(type));
+                const LONG edge=backdrop_active_?-1:0;
+                const MARGINS margins{edge,edge,edge,edge};
+                DwmExtendFrameIntoClientArea(window,&margins);
+            }
+        }
+        renderer_.set_backdrop_active(backdrop_active_);
+        model_.theme=theme_;
+        model_.theme_resources=theme_resources_;
+        if (window) redraw();
+    }
+    // WM_SETTINGCHANGE: the system scheme, transparency preference or contrast
+    // theme may have changed while the window is open.
+    void settings_changed() {
+        const auto previous=theme_;
+        theme_=resolve_theme(appearance_.theme);
+        if (theme_!=previous || page_=="connection") redraw();
     }
     void size(int width, int height) {
         if (!width || !height) return;
@@ -238,43 +352,17 @@ public:
         redraw();
     }
     void dpi(UINT value) { renderer_.set_dpi(value); redraw(); }
-    void paint() { renderer_.paint(window, model_, layout_, Theme::dark); }
+    void paint() { renderer_.paint(window, model_, layout_, theme_); }
     void closing() {
         if (close_prompt_open_) return;
         commit_concurrency();
         if (close_behavior_=="tray") { minimize_to_tray(); return; }
         if (close_behavior_=="exit") { DestroyWindow(window); return; }
-
-        constexpr int to_tray=101, exit_app=102;
-        const TASKDIALOG_BUTTON choices[]{{to_tray,L"进入托盘"},{exit_app,L"直接退出"}};
-        TASKDIALOGCONFIG dialog{};
-        dialog.cbSize=sizeof(dialog);
-        dialog.hwndParent=window;
-        dialog.hInstance=GetModuleHandleW(nullptr);
-        dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
-        dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;
-        dialog.pszWindowTitle=L"肥鱼重工";
-        dialog.pszMainIcon=MAKEINTRESOURCEW(IDI_FATFISHBOX);
-        dialog.pszMainInstruction=L"关闭窗口时怎么处理？";
-        dialog.pszContent=L"进入托盘后，肥鱼重工和本机 MCP 服务会继续运行。";
-        dialog.cButtons=static_cast<UINT>(std::size(choices));
-        dialog.pButtons=choices;
-        dialog.nDefaultButton=to_tray;
-        dialog.pszVerificationText=L"记住我的选择";
-        int action=IDCANCEL;
-        BOOL remember=FALSE;
         close_prompt_open_=true;
-        const auto shown=TaskDialogIndirect(&dialog,&action,nullptr,&remember);
-        close_prompt_open_=false;
-        if (FAILED(shown)) {
-            notice_=L"无法打开关闭提示。可在设置中选择关闭行为。";
-            redraw();
-            return;
-        }
-        if (action!=to_tray && action!=exit_app) return;
-        if (remember && !save_close_behavior(action==to_tray?"tray":"exit")) return;
-        if (action==to_tray) minimize_to_tray();
-        else DestroyWindow(window);
+        ask(L"关闭窗口时怎么处理？",
+            L"进入托盘后，肥鱼重工和本机 MCP 服务会继续运行。可以在「设置 → 常规」里记住默认行为。",
+            L"进入托盘",[this] {minimize_to_tray();},
+            L"直接退出",[this] {DestroyWindow(window);});
     }
     void remove_tray_icon() {
         if (!tray_registered_) return;
@@ -303,6 +391,7 @@ public:
     void activate(bool active) {
         model_.active = active;
         if (!active) {
+            if (dialog_.is_open()) dialog_.deactivate(model_);
             commit_concurrency();
             ComboBox::dismiss(model_);
             refresh_combo_layout();
@@ -388,24 +477,6 @@ public:
         if (pressed == hit(x,y)) click(pressed);
         InvalidateRect(window,nullptr,FALSE);
     }
-    void session_context(int x,int y) {
-        const auto* control=widget(model_,hit(x,y));
-        if (!control || !control->action.starts_with("row.")) return;
-        const auto row=visible_sessions_.at(std::stoul(control->action.substr(4)));
-        if (row.value("readOnly",false) || !row.value("resultVersion","").empty()) return;
-        HMENU menu=CreatePopupMenu();
-        if (!menu) return;
-        AppendMenuW(menu,MF_STRING,1,L"标记为失败");
-        POINT point{x,y}; ClientToScreen(window,&point);
-        const auto command=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,window,nullptr);
-        DestroyMenu(menu);
-        if (command!=1) return;
-        const auto key=row.at("id").get<std::string>(),queue=current_queue_;
-        job([this,key,queue] {return cluster_.for_queue(queue).mark_desktop_failed(key);},[this](Json) {
-            local_snapshot();
-            notice_=L"已标记为失败，会话已进入待处理";
-        });
-    }
     void lost_capture() {
         drag_list_.reset();
         scroll_bar_.pointer_up();
@@ -478,6 +549,24 @@ public:
         }
         auto* box = widget(model_,model_.focused);
         if (!box || !box->enabled) return false;
+        if (dialog_.is_open()) {
+            const std::map<WPARAM,std::string_view> chords{{VK_RETURN,"Enter"},{VK_ESCAPE,"Escape"},
+                {VK_TAB,"Tab"},{VK_LEFT,"Left"},{VK_RIGHT,"Right"},{VK_UP,"Up"},{VK_DOWN,"Down"}};
+            if (const auto chord=chords.find(pressed); chord!=chords.end() &&
+                dialog_.handle_key(model_,layout_,chord->second)) {
+                redraw();
+                return true;
+            }
+        }
+        if (Segmented::is_segment(*box)) {
+            const std::map<WPARAM,std::string_view> keys{{VK_LEFT,"Left"},{VK_RIGHT,"Right"},
+                {VK_HOME,"Home"},{VK_END,"End"},{VK_RETURN,"Enter"},{VK_SPACE,"Space"}};
+            if (const auto key=keys.find(pressed); key!=keys.end() &&
+                Segmented::handle_key(model_,"pools.segment",key->second).handled) {
+                redraw();
+                return true;
+            }
+        }
         if (box->kind==WidgetKind::tab) {
             const std::map<WPARAM,std::string_view> keys{{VK_LEFT,"Left"},{VK_RIGHT,"Right"},
                 {VK_HOME,"Home"},{VK_END,"End"},{VK_RETURN,"Enter"},{VK_SPACE,"Space"}};
@@ -487,12 +576,17 @@ public:
                 return true;
             }
         }
-        if (Expander::is_header(*box) && (pressed==VK_RETURN || pressed==VK_SPACE)) {
+        if ((Expander::is_header(*box) || SettingsExpander::is_header(*box)) &&
+            (pressed==VK_RETURN || pressed==VK_SPACE)) {
             click(model_.focused);
             return true;
         }
         if (box->visual==WidgetVisual::toggle_switch && pressed==VK_SPACE)
             return ToggleSwitch::key_down(model_,"Space");
+        if (box->kind==WidgetKind::checkbox && pressed==VK_SPACE) {
+            click(model_.focused);
+            return true;
+        }
         if (ScrollBar::matches(*box)) {
             const std::map<WPARAM,std::string_view> keys{{VK_UP,"Up"},{VK_DOWN,"Down"},
                 {VK_HOME,"Home"},{VK_END,"End"},{VK_PRIOR,"PageUp"},{VK_NEXT,"PageDown"}};
@@ -592,6 +686,7 @@ public:
             }
         } else {
             notice_ = error_;
+            notice_severity_=InfoBarSeverity::error;
             if (page_=="pools") {
                 try { settings_=cluster_.invoke("cluster_get_settings");update_pools(); }
                 catch (const std::exception&) { fatfish::diagnostics::caught();}
@@ -639,6 +734,26 @@ public:
         if (sessions_worker_.joinable()) sessions_worker_.join();
         apply_session_refresh();
         if (std::exchange(refresh_requested_,false)) refresh_sessions_automatically();
+    }
+    // Runs the action an accepted dialog deferred, on the UI thread message loop.
+    // Informational dialog with a single close command.
+    void tell(std::wstring title,std::wstring message) {
+        ContentDialogOptions options;
+        options.id="dialog.tell";
+        options.title=std::move(title);
+        options.subtitle=std::move(message);
+        options.close={"close",L"关闭",true};
+        options.default_button=DialogButton::close;
+        options.fit_to_content=true;
+        pending_dialog_=std::move(options);
+        dialog_result_=nullptr;
+        redraw();
+    }
+    void run_pending_action() {
+        auto action=std::move(pending_action_);
+        pending_action_=nullptr;
+        if (action) action();
+        redraw();
     }
     void receive_detail_result() {
         if (detail_worker_.joinable()) detail_worker_.join();
@@ -725,8 +840,17 @@ private:
     std::optional<Json> result_;
     std::function<void(Json)> callback_;
     std::wstring notice_, error_, output_;
+    InfoBarSeverity notice_severity_=InfoBarSeverity::informational;
     wchar_t surrogate_{};
     bool result_loaded_=false,result_loading_=false;
+    Appearance appearance_;
+    std::shared_ptr<const ThemeResources> theme_resources_;
+    Theme theme_=Theme::dark;
+    bool backdrop_capable_=false,backdrop_active_=false;
+    ContentDialog dialog_;
+    std::optional<ContentDialogOptions> pending_dialog_;
+    std::function<void(DialogResult)> dialog_result_;
+    std::function<void()> pending_action_;
     std::string page_ = "sessions";
     std::array<ListViewport,7> viewports_{{{"scroll.running"},{"scroll.pending"},{"scroll.processed"},
         {"scroll.enabled_pools"},{"scroll.all_pools"},{"scroll.settings"},{"scroll.teams"}}};
@@ -739,7 +863,9 @@ private:
 
     static bool interactive(const Widget* w) {
         return w && w->enabled && (w->kind==WidgetKind::textbox || w->kind==WidgetKind::button ||
-            w->kind==WidgetKind::select || w->kind==WidgetKind::tab || Expander::is_header(*w) ||
+            w->kind==WidgetKind::select || w->kind==WidgetKind::checkbox || w->kind==WidgetKind::tab ||
+            Expander::is_header(*w) ||
+            SettingsExpander::is_header(*w) || Segmented::is_segment(*w) || SettingsCard::is_card(*w) ||
             w->visual==WidgetVisual::toggle_switch || ScrollBar::matches(*w));
     }
     NOTIFYICONDATAW tray_icon() const {
@@ -862,6 +988,22 @@ private:
         refresh_combo_layout();
         if (!change.selection_changed) return;
         if (change.key.starts_with("schedule.")) save_schedule(change.key,change.new_value);
+        else if (change.key=="appearance.theme" || change.key=="appearance.backdrop") {
+            fields_[change.key]=widen(change.new_value);
+            const std::string_view member=change.key=="appearance.theme"?
+                std::string_view("theme"):std::string_view("backdrop");
+            try {
+                const auto value=cluster_.invoke("cluster_desktop_appearance",
+                    {{std::string(member),change.new_value}});
+                appearance_.theme=value.value("theme","system");
+                appearance_.backdrop=value.value("backdrop","mica");
+                apply_appearance();
+                notice_=member=="theme"?L"主题已切换":L"窗口材质已切换";
+            } catch (const std::exception& error) { fatfish::diagnostics::caught();
+                notice_=L"外观设置保存失败 · "+widen(error.what());
+            }
+            redraw();
+        }
         else if (change.key=="closeBehavior") {
             if (save_close_behavior(change.new_value)) notice_=L"关闭行为已保存";
             redraw();
@@ -915,6 +1057,32 @@ private:
         const auto scoped=current_queue_.empty()?cluster_:cluster_.for_queue(current_queue_);
         job([scoped, operation=std::move(operation), input=std::move(input)] { return scoped.invoke(operation,input); },
             std::move(after));
+    }
+    // Modal confirmation rendered by the ContentDialog component. The accepted
+    // work runs on the next message, after the component finished closing.
+    void ask(std::wstring title,std::wstring message,std::wstring primary,std::function<void()> accepted,
+             std::wstring secondary={},std::function<void()> alternate={}) {
+        ContentDialogOptions options;
+        options.id="dialog.ask";
+        options.title=std::move(title);
+        options.subtitle=std::move(message);
+        options.primary={"primary",std::move(primary),true};
+        if (!secondary.empty()) options.secondary={"secondary",std::move(secondary),true};
+        options.close={"close",L"取消",true};
+        options.default_button=DialogButton::primary;
+        options.fit_to_content=true;
+        pending_dialog_=std::move(options);
+        dialog_result_=[accepted=std::move(accepted),alternate=std::move(alternate)](DialogResult result) {
+            if (result==DialogResult::primary && accepted) accepted();
+            else if (result==DialogResult::secondary && alternate) alternate();
+        };
+        redraw();
+    }
+    void apply_pools(const Json& value) {
+        if (value.contains("settings") && value.at("settings").is_object()) settings_=value.at("settings");
+        notice_severity_=InfoBarSeverity::success;
+        update_pools();
+        redraw();
     }
     void set_dsh_draft(const Json& row) {
         for (auto key : {"configPath","authPath"})
@@ -1235,6 +1403,38 @@ private:
         model_.ui.widgets.push_back(std::move(item));
         return model_.ui.widgets.back();
     }
+    // A widget added to a child surface: the surface origin already carries the
+    // caption offset, so the convenience offset of add() is removed again.
+    Widget& add_in(std::string key, WidgetKind kind, std::wstring label, float x,float y,float w,float h,
+                   std::string surface) {
+        auto& item=add(std::move(key),kind,std::move(label),x,y,w,h,std::move(surface));
+        item.bounds.top-=title_bar_.height();
+        item.bounds.bottom-=title_bar_.height();
+        return item;
+    }
+    void button_in(std::string key,std::wstring name,float x,float y,float w,bool primary,bool allowed,
+                   const std::string& surface) {
+        auto& item=add_in(std::move(key),WidgetKind::button,name,x,y,w,32,surface);
+        Button(ButtonOptions{.text=std::move(name),.primary=primary,.enabled=allowed && !busy_,.width=w}).apply(item);
+    }
+    void label_in(std::wstring text,float x,float y,float w,float size,const std::string& surface,
+                  ColorToken color=ColorToken::text_secondary) {
+        if (w<=0 || text.empty()) return;
+        const auto h=std::max(23.f,size*1.45f);
+        auto& item=add_in("",WidgetKind::label,L"",x,y,w,h,surface);
+        TextBlock({.text=std::move(text),.font_role=FontRole::body,.font_size=size,.wrap=false,.max_lines=1,
+            .width=w,.height=h,.foreground=color}).apply(item);
+    }
+    // Page-level InfoBar for the current notice. Returns the vertical space it
+    // occupies, so the page can push its content below the banner.
+    float notice_bar(const std::string& key,float y,float width) {
+        if (notice_.empty() || width<120) return 0;
+        InfoBar bar({.title=L"",.message=notice_,.severity=notice_severity_,.is_open=true,.closable=true,
+            .icon=true,.close_label=L"关闭"});
+        // Root-surface components use client coordinates; page coordinates start
+        // below the custom caption.
+        return bar.append(model_,"root",key,width,y+title_bar_.height())+8;
+    }
     void label(std::wstring text,float x,float y,float w,float size=14,std::string surface="root",
                ColorToken color=ColorToken::text_primary,bool strong=false) {
         if (w<=0 || text.empty()) return;
@@ -1466,45 +1666,156 @@ private:
         session_section(List::teams,managers,x,top,right,bottom,heading);
     }
     static constexpr float settings_top=64;
-    float settings_expander(const std::string& section,std::wstring name,float x,float y,float right,float content_height,
-                            const std::function<void(float,const std::string&)>& add_content) {
-        const bool expanded=expanded_settings_.value(section,false);
-        const auto surface="settings."+section;
-        const auto body=y+Expander::header_height;
-        const auto bottom=body+(expanded?content_height:0.f);
-        panel(surface,{x,y,right,bottom});
-        auto& card=model_.ui.surfaces.back();
-        card.parent="settings.viewport";
-        card.bounds={0,y-settings_top,right-x,bottom-settings_top};
-        const auto first=model_.ui.widgets.size();
-        auto& header=add(surface+".header",WidgetKind::disclosure,L"",x,y,right-x,Expander::header_height,surface);
-        Expander({.title=std::move(name),.expanded=expanded,.width=right-x}).apply(header);
-        if (expanded) add_content(body,surface);
-        for (std::size_t i=first;i<model_.ui.widgets.size();++i) {
-            auto& bounds=model_.ui.widgets[i].bounds;
-            bounds.left-=x;
-            bounds.right-=x;
-            bounds.top-=y+title_bar_.height();
-            bounds.bottom-=y+title_bar_.height();
+    struct SettingsRow {
+        std::wstring header, description;
+        Size content{};
+        std::function<void(const std::string&)> build;
+    };
+    struct SettingsGroup {
+        std::string id;
+        std::wstring title, description, icon;
+        std::vector<SettingsRow> rows;
+    };
+    // Widgets hosted by a SettingsCard content slot: the slot is a transparent
+    // child panel, so the widgets use its local coordinates.
+    void text_in(const std::string& key,float x,float y,float w,const std::string& surface) {
+        auto& item=add_in("input."+key,WidgetKind::textbox,L"",x,y,w,32,surface);
+        item.binding=key;
+        TextBox(TextBoxOptions{.text=fields_[key],.enabled=!busy_}).apply(item);
+    }
+    void combo_in(const std::string& key,float x,float y,float w,std::vector<Choice> options,
+                  const std::string& surface) {
+        const auto value=narrow(fields_[key]);
+        if (std::ranges::find(options,value,&Choice::key)==options.end()) options.push_back({value,fields_[key]});
+        auto& item=add_in(key,WidgetKind::select,L"",x,y,w,32,surface);
+        ComboBox({L"",std::move(options),fields_[key],!busy_,w}).apply(item);
+    }
+    SettingsExpanderOptions settings_options(const SettingsGroup& group) const {
+        SettingsExpanderOptions options;
+        options.header.header=group.title;
+        options.header.description=group.description;
+        options.header.header_icon=group.icon;
+        options.expanded=expanded_settings_.value(group.id,false);
+        options.enabled=!busy_;
+        for (const auto& row:group.rows) {
+            SettingsExpanderItem item;
+            item.card.header=row.header;
+            item.card.description=row.description;
+            item.card.content=row.content;
+            options.items.push_back(std::move(item));
         }
-        return bottom+8;
+        return options;
+    }
+    // One Community Toolkit SettingsExpander section: the header opens the
+    // section and every row is a SettingsCard whose content slot hosts the
+    // caller's controls. Returns the section height in DIP.
+    float settings_group(const SettingsGroup& group,float x,float y,float width) {
+        const auto options=settings_options(group);
+        const SettingsExpander expander(options);
+        const auto height=expander.layout(width).height;
+        const auto placement=expander.append(model_,"settings.viewport","settings."+group.id,x,
+            y+title_bar_.height(),width);
+        if (options.expanded)
+            for (std::size_t i=0;i<group.rows.size() && i<placement.items.size();++i)
+                group.rows[i].build(placement.items[i].content_surface);
+        return height;
+    }
+    std::vector<SettingsGroup> settings_groups() {
+        fields_["appearance.theme"]=widen(appearance_.theme);
+        fields_["appearance.backdrop"]=widen(appearance_.backdrop);
+        const bool ready=!dsh_draft_needs_authorization();
+        std::vector<SettingsGroup> groups;
+        SettingsGroup appearance;
+        appearance.id="appearance";
+        appearance.title=L"外观";
+        appearance.description=L"主题与窗口材质";
+        appearance.icon=L"\uE790";
+        appearance.rows.push_back({.header=L"主题模式",.description=L"跟随系统时使用 Windows 的浅色或深色设置",
+            .content={220,32},.build=[this](const std::string& surface) {
+                combo_in("appearance.theme",0,0,220,{{"system",L"跟随系统"},{"light",L"浅色"},{"dark",L"深色"}},surface);
+            }});
+        appearance.rows.push_back({.header=L"窗口材质",.description=backdrop_capable_?
+            L"Mica、Mica 替代和亚克力由 Windows 合成；切换后立即生效":L"当前系统不支持系统材质，窗口保持不透明",
+            .content={220,32},.build=[this](const std::string& surface) {
+                combo_in("appearance.backdrop",0,0,220,{{"mica",L"Mica"},{"mica_alt",L"Mica 替代"},
+                    {"acrylic",L"亚克力"},{"opaque",L"不透明"}},surface);
+            }});
+        groups.push_back(std::move(appearance));
+        SettingsGroup general;
+        general.id="general";
+        general.title=L"常规";
+        general.description=L"关闭行为、并发和引导";
+        general.icon=L"\uE713";
+        general.rows.push_back({.header=L"关闭窗口时",.description=L"关闭按钮的行为",.content={200,32},
+            .build=[this](const std::string& surface) {
+                combo_in("closeBehavior",0,0,200,
+                    {{"ask",L"每次询问"},{"tray",L"进入托盘"},{"exit",L"直接退出"}},surface);
+            }});
+        general.rows.push_back({.header=L"最大并发数量",.description=L"默认 20 · 含项目经理 · 不停止在途任务",
+            .content={236,32},.build=[this](const std::string& surface) {
+                text_in("team.totalConcurrency",0,0,136,surface);
+                button_in("save_team",L"保存",144,0,92,true,true,surface);
+            }});
+        general.rows.push_back({.header=L"使用引导",.description=L"重新查看连接、模型和队列的设置步骤",
+            .content={172,32},.build=[this](const std::string& surface) {
+                button_in("nav.onboarding",L"重新进入使用引导",0,0,172,false,true,surface);
+            }});
+        groups.push_back(std::move(general));
+        SettingsGroup dsh;
+        dsh.id="dsh";
+        dsh.title=L"DSH 连接";
+        dsh.description=L"支持 DSH "+widen(fatfish::supported_dsh_version);
+        dsh.icon=L"\uE774";
+        dsh.rows.push_back({.header=L"连接配置",.description=L"选择已保存的连接或自动识别",
+            .content={364,32},.build=[this](const std::string& surface) {
+                combo_in("dshProfile",0,0,260,dsh_profile_options(),surface);
+                button_in("detect_dsh",L"自动识别",268,0,96,false,true,surface);
+            }});
+        dsh.rows.push_back({.header=L"配置名称",.description=L"显示在连接列表里的名称",.content={320,32},
+            .build=[this](const std::string& surface) {text_in("dshName",0,0,320,surface);}});
+        dsh.rows.push_back({.header=L"DSH 配置文件",.description=L"DSH 配置文件的完整路径",.content={360,32},
+            .build=[this](const std::string& surface) {text_in("configPath",0,0,360,surface);}});
+        dsh.rows.push_back({.header=L"本机授权文件",.description=L"留空时跟随配置文件",.content={360,32},
+            .build=[this](const std::string& surface) {text_in("authPath",0,0,360,surface);}});
+        dsh.rows.push_back({.header=L"连接测试",.description=L"验证本机 DSH 授权文件是否可用",
+            .content={308,32},.build=[this,ready](const std::string& surface) {
+                button_in("test_dsh",L"测试连接",0,0,96,false,ready,surface);
+                button_in("check_dsh_version",L"检测版本",104,0,96,false,ready,surface);
+                if (std::ranges::any_of(detected_dsh_,[](const Json& row){return row.value("setupRequired",false);}))
+                    button_in("authorize_dsh_desktop",L"自动授权",208,0,100,true,true,surface);
+            }});
+        dsh.rows.push_back({.header=L"导入与保存",.description=L"导入会读取 DSH 的账号、模型目录和当前连接",
+            .content={236,32},.build=[this,ready](const std::string& surface) {
+                button_in("import",page_=="onboarding"?L"导入并继续":L"导入并启用",0,0,116,true,ready,surface);
+                button_in("save_connection",L"保存并启用",124,0,112,false,ready,surface);
+            }});
+        groups.push_back(std::move(dsh));
+        return groups;
     }
     void connection_page(float x,float right,float h) {
-        constexpr float general_height=199,dsh_height=366;
         const float width=right-x;
         const float about_width=std::clamp(width*.30f,158.f,310.f);
         const float column_right=right-about_width-14;
-        const float viewport_bottom=std::max(settings_top+1,h-29);
-        const float viewport_height=viewport_bottom-settings_top;
-        const float content_height=2*Expander::header_height+8+
-            (expanded_settings_.value("general",false)?general_height:0)+
-            (expanded_settings_.value("dsh",false)?dsh_height:0);
+        const float settings_width=column_right-x;
+        const float banner=notice_bar("notice.settings",settings_top,column_right-x);
+        const float viewport_top=settings_top+banner;
+        const float viewport_bottom=std::max(viewport_top+1,h-29);
+        const float viewport_height=viewport_bottom-viewport_top;
+        const auto groups=settings_groups();
+        std::vector<float> heights;
+        float extent=0;
+        for (const auto& group:groups) {
+            const SettingsExpander expander(settings_options(group));
+            const auto height=expander.layout(settings_width).height;
+            heights.push_back(height);
+            extent+=height+8;
+        }
         auto& view=viewport(List::settings);
-        view.bounds={x,settings_top+title_bar_.height(),column_right,viewport_bottom+title_bar_.height()};
-        view.maximum=std::max(0.f,content_height-viewport_height)/row_height;
+        view.bounds={x,viewport_top+title_bar_.height(),column_right,viewport_bottom+title_bar_.height()};
+        view.maximum=std::max(0.f,extent-viewport_height)/row_height;
         view.offset=std::clamp(view.offset,0.0,view.maximum);
         const float settings_right=column_right-(view.maximum>0?16.f:0.f);
-        panel("settings.viewport",{x,settings_top,settings_right,viewport_bottom},SurfaceVisual::transparent);
+        panel("settings.viewport",{x,viewport_top,settings_right,viewport_bottom},SurfaceVisual::transparent);
         model_.ui.surfaces.back().scroll=static_cast<float>(view.offset)*row_height;
         if (view.maximum>0) {
             auto& bar=ScrollBar({.label=L"滚动设置",.maximum=view.maximum,.value=view.offset,
@@ -1512,19 +1823,14 @@ private:
             bar.area=WidgetArea::absolute;
             bar.bounds={column_right-14,view.bounds.top,column_right,view.bounds.bottom};
         }
-        const float left=x+16, edge=settings_right-16, form=edge-left;
-        auto y=settings_expander("general",L"常规",x,settings_top,settings_right,general_height,[&](float body,const std::string& surface) {
-            combo("closeBehavior",L"关闭窗口时",left,body+6,form,
-                {{"ask",L"每次询问"},{"tray",L"进入托盘"},{"exit",L"直接退出"}},surface);
-            field("team.totalConcurrency",L"最大并发数量",left,body+68,std::max(90.f,form-114),surface);
-            button("save_team",L"保存",edge-90,body+92,90,true,true,surface);
-            label(L"默认 20 · 含项目经理 · 不停止在途任务",left,body+129,form,12,surface,ColorToken::text_secondary);
-            button("nav.onboarding",L"重新进入使用引导",left,body+158,std::min(172.f,form),false,true,surface);
-        });
-        settings_expander("dsh",L"DSH 连接",x,y,settings_right,dsh_height,[&](float body,const std::string& surface) {
-            connection_fields(left,edge,body,surface);
-        });
-
+        const bool narrow=settings_width<640;
+        float y=viewport_top;
+        for (std::size_t index=0;index<groups.size();++index) {
+            settings_group(groups[index],x,y,settings_right-x);
+            y+=heights[index]+8;
+        }
+        if (narrow) label_in(L"窗口较窄时，设置卡片会把控件换行显示。",16,extent+16,
+            std::max(80.f,settings_right-x-32),12,"settings.viewport",ColorToken::text_tertiary);
         const float about_left=right-about_width;
         const float text_width=about_width-36;
         const bool narrow_about=about_width<205.f;
@@ -1575,69 +1881,197 @@ private:
         label(legacy?L"历史队列保留原有记录。":active_team || !running_.empty()?L"执行中的队列暂不能删除。":L"删除只移除队列入口，历史记录仍会保留。",left+114,358,form-114,12,"queue.edit",ColorToken::text_secondary);
         label(L"共 "+std::to_wstring(queues_.size())+L" 个队列 · 切换队列不会停止正在执行的任务",x+4,412,right-x-8,12,"root",ColorToken::text_secondary);
     }
-    void pools_section(List,float x,float top,float right,float bottom) {
+    struct PoolModel {
+        std::string id;
+        std::wstring name, description, effort;
+        std::vector<Choice> efforts;
+        bool enabled=false, retired=false;
+    };
+    struct PoolAccount {
+        std::string id;
+        std::wstring name, summary;
+        std::vector<PoolModel> models;
+    };
+    // A model that the provider no longer lists in the last imported catalog.
+    bool model_retired(const std::string& provider,const std::string& model) const {
+        const auto roster=settings_.value("modelCatalog",Json::object());
+        const auto group=roster.find(provider);
+        if (group==roster.end() || !group->is_array()) return false;
+        return std::ranges::none_of(*group,[&](const Json& id){return id==model;});
+    }
+    std::vector<PoolAccount> pool_accounts() const {
+        std::vector<PoolAccount> accounts;
         const auto& pools=settings_.at("pools");
-        struct AccountCard {std::string id;std::vector<std::string> models;float height;};
-        std::vector<AccountCard> cards;float extent=0;
         for (const auto& [account,models]:account_models_) {
-            std::vector<std::string> visible;
-            for (const auto& id:models) if (!enabled_models_only_ || pools.at(id).value("enabled",false)) visible.push_back(id);
-            if (enabled_models_only_ && visible.empty()) continue;
-            const float height=74.f+(expanded_accounts_.contains(account)?96.f*float(visible.size()):0.f);
-            cards.push_back({account,std::move(visible),height});extent+=height+10;
+            PoolAccount card;
+            card.id=account;
+            const auto& row=settings_.at("accounts").at(account);
+            card.name=title(row,"name");
+            if (card.name.empty()) card.name=widen(account);
+            std::size_t enabled=0,retired=0;
+            for (const auto& id:models) {
+                const auto& pool=pools.at(id);
+                const bool on=pool.value("enabled",false);
+                if (on) ++enabled;
+                if (enabled_models_only_ && !on) continue;
+                PoolModel model;
+                model.id=id;
+                model.name=title(pool,"name");
+                if (model.name.empty()) model.name=widen(pool.value("model",""));
+                model.enabled=on;
+                model.retired=model_retired(pool.value("provider",""),pool.value("model",""));
+                if (model.retired) ++retired;
+                const auto saved=pool.value("effort","");
+                model.effort=widen(saved);
+                model.efforts.push_back({"",L"默认思考强度"});
+                for (const auto& option:pool.value("efforts",Json::array()))
+                    if (option.is_string())
+                        model.efforts.push_back({option.get<std::string>(),widen(option.get<std::string>())});
+                if (std::ranges::find(model.efforts,saved,&Choice::key)==model.efforts.end())
+                    model.efforts.push_back({saved,widen(saved)+L"（已下架）",false});
+                model.description=std::wstring(on?L"已启用 · 自动分配":L"已停用")+L" · "+widen(pool.value("model",""));
+                if (model.retired) model.description+=L" · 已下架";
+                card.models.push_back(std::move(model));
+            }
+            if (enabled_models_only_ && card.models.empty()) continue;
+            card.summary=std::to_wstring(models.size())+L" 个模型 · "+std::to_wstring(enabled)+L" 个已启用";
+            if (retired) card.summary+=L" · "+std::to_wstring(retired)+L" 个已下架";
+            accounts.push_back(std::move(card));
         }
+        return accounts;
+    }
+    SettingsExpanderOptions pool_options(const PoolAccount& account) const {
+        SettingsExpanderOptions options;
+        options.header.header=account.name;
+        options.header.description=account.summary;
+        options.header.header_icon=L"\uE716";
+        options.header.content={104,32};
+        options.expanded=expanded_accounts_.contains(account.id);
+        options.enabled=!busy_;
+        SettingsExpanderItem rename;
+        rename.card.header=L"账号名称";
+        rename.card.description=L"只修改在本机显示的名称，不影响 DSH";
+        rename.card.content={300,32};
+        options.items.push_back(std::move(rename));
+        for (const auto& model:account.models) {
+            SettingsExpanderItem item;
+            item.card.header=model.name;
+            item.card.description=model.description;
+            item.card.content={400,32};
+            options.items.push_back(std::move(item));
+        }
+        SettingsExpanderItem add;
+        add.card.header=L"添加模型";
+        add.card.description=L"登记 DSH 目录里还没有的模型 ID";
+        add.card.content={320,32};
+        options.items.push_back(std::move(add));
+        return options;
+    }
+    void pool_model_content(const PoolModel& model,const std::string& surface) {
+        // The enable control is a CheckBox owned by the host widget list: a
+        // component appended into a library-created content panel carries its own
+        // caption offset and does not share the slot's hit geometry, so the card
+        // would show a switch that cannot be clicked.
+        auto& enable=add_in("schedule.enabled."+model.id,WidgetKind::checkbox,L"",0,0,132,32,surface);
+        CheckBox({.text=L"启用",.state=model.enabled?CheckState::checked:CheckState::unchecked,.enabled=!busy_,
+            .width=132}).apply(enable);
+        auto& choice=add_in("schedule.effort."+model.id,WidgetKind::select,L"",140,0,160,32,surface);
+        ComboBox({L"思考强度",model.efforts,model.effort,!busy_,160}).apply(choice);
+        button_in("pool.delete."+model.id,L"删除",308,0,92,false,true,surface);
+    }
+    void pool_rename_content(const std::string& account,const std::wstring& name,const std::string& surface) {
+        const auto key="accountName."+account;
+        auto& draft=fields_[key];
+        if (draft.empty()) draft=name;
+        auto& box=add_in("input."+key,WidgetKind::textbox,L"",0,0,196,32,surface);
+        box.binding=key;
+        TextBox(TextBoxOptions{.text=draft,.enabled=!busy_}).apply(box);
+        button_in("account.rename."+account,L"保存",204,0,96,false,true,surface);
+    }
+    void pool_add_content(const std::string& account,const std::string& surface) {
+        const auto key="newModel."+account;
+        auto& box=add_in("input."+key,WidgetKind::textbox,L"",0,0,196,32,surface);
+        box.binding=key;
+        TextBox(TextBoxOptions{.text=fields_[key],.enabled=!busy_}).apply(box);
+        button_in("account.add."+account,L"添加",204,0,96,false,true,surface);
+    }
+    void pools_section(float x,float top,float right,float bottom) {
+        const auto accounts=pool_accounts();
         auto& view=viewport(List::all_pools);
+        const float width=right-x;
+        std::vector<SettingsExpanderOptions> options;
+        std::vector<float> heights;
+        float extent=0;
+        for (const auto& account:accounts) {
+            options.push_back(pool_options(account));
+            const SettingsExpander expander(options.back());
+            const auto height=expander.layout(width).height;
+            heights.push_back(height);
+            extent+=height+10;
+        }
         view.bounds={x,top+title_bar_.height(),right,bottom+title_bar_.height()};
-        view.maximum=std::max(0.f,extent-(bottom-top))/row_height;view.offset=std::clamp(view.offset,0.0,view.maximum);
-        const float edge=right-(view.maximum>0?18.f:0.f),width=edge-x;
+        view.maximum=std::max(0.f,extent-(bottom-top))/row_height;
+        view.offset=std::clamp(view.offset,0.0,view.maximum);
+        const float edge=right-(view.maximum>0?18.f:0.f);
         panel("pools.viewport",{x,top,edge,bottom},SurfaceVisual::transparent);
         model_.ui.surfaces.back().scroll=float(view.offset)*row_height;
         if (view.maximum>0) {
-            auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,.viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
+            auto& bar=ScrollBar({.label=L"滚动账号与模型",.maximum=view.maximum,.value=view.offset,
+                .viewport=(bottom-top)/row_height,.length=bottom-top}).append(model_,"root",view.key);
             bar.area=WidgetArea::absolute;bar.bounds={right-14,view.bounds.top,right,view.bounds.bottom};
         }
-        float y=top;
-        for (const auto& card:cards) {
-            const auto surface="account."+card.id;
-            panel(surface,{x,y,edge,y+card.height});auto& card_surface=model_.ui.surfaces.back();card_surface.parent="pools.viewport";card_surface.bounds={0,y-top,width,y-top+card.height};
-            const auto first=model_.ui.widgets.size();
-            const auto& models=account_models_.at(card.id);
-            const auto enabled=std::ranges::count_if(models,[&](const auto& id){return pools.at(id).value("enabled",false);});
-            auto& header=add("expand."+card.id,WidgetKind::disclosure,L"",x,y,width,48,surface);
-            Expander({.title=title(settings_.at("accounts").at(card.id),"name"),.expanded=expanded_accounts_.contains(card.id),.enabled=!busy_,.width=width}).apply(header);
-            label(std::to_wstring(enabled)+L" 个已启用 / "+std::to_wstring(models.size())+L" 个模型",x+20,y+47,width-40,12,surface,ColorToken::text_secondary);
-            if (expanded_accounts_.contains(card.id)) {
-                float line=y+74;
-                for (const auto& id:card.models) {
-                    const auto& row=pools.at(id);const auto on=row.value("enabled",false);
-                    const auto row_surface=surface+".model."+id;
-                    panel(row_surface,{x+10,line+2,edge-10,line+90});
-                    auto& model_card=model_.ui.surfaces.back();model_card.parent=surface;model_card.bounds={10,line-y+2,width-10,line-y+90};
-                    const auto row_first=model_.ui.widgets.size();
-                    label(title(row,"name"),x+20,line+9,width-110,14,row_surface,ColorToken::text_primary,true);
-                    auto& toggle=ToggleSwitch({.on=on,.enabled=!busy_}).append(model_,row_surface,"schedule.enabled."+id);
-                    toggle.action=toggle.key;toggle.area=WidgetArea::absolute;toggle.bounds={edge-74,line-21+title_bar_.height(),edge-22,line+35+title_bar_.height()};
-                    label(on?L"已启用 · 自动分配":L"已停用",x+20,line+52,std::max(80.f,width-226),12,row_surface,on?ColorToken::status_success:ColorToken::text_tertiary);
-                    std::vector<Choice> options{{"",L"默认思考强度"}};const auto saved=row.value("effort","");
-                    for (const auto& option:row.value("efforts",Json::array())) options.push_back({option.get<std::string>(),widen(option.get<std::string>())});
-                    if (std::ranges::find(options,saved,&Choice::key)==options.end()) options.push_back({saved,widen(saved)+L"（已下架）",false});
-                    auto& choice=add("schedule.effort."+id,WidgetKind::select,L"",edge-194,line+45,174,32,row_surface);
-                    ComboBox({L"思考强度",std::move(options),widen(saved),!busy_,174}).apply(choice);
-                    for (std::size_t i=row_first;i<model_.ui.widgets.size();++i) {auto& r=model_.ui.widgets[i].bounds;r.left-=x+10;r.right-=x+10;r.top-=line+2+title_bar_.height();r.bottom-=line+2+title_bar_.height();}
-                    line+=96;
-                }
+        float y=0;
+        for (std::size_t index=0;index<accounts.size();++index) {
+            const auto& account=accounts[index];
+            const SettingsExpander expander(options[index]);
+            const auto placement=expander.append(model_,"pools.viewport","account."+account.id,x,
+                top+title_bar_.height()+y,width);
+            button_in("account.delete."+account.id,L"删除账号",0,0,104,false,true,placement.header_content_surface);
+            if (options[index].expanded) {
+                if (!placement.items.empty())
+                    pool_rename_content(account.id,account.name,placement.items.front().content_surface);
+                for (std::size_t i=0;i<account.models.size() && i+1<placement.items.size();++i)
+                    pool_model_content(account.models[i],placement.items[i+1].content_surface);
+                if (placement.items.size()>account.models.size()+1)
+                    pool_add_content(account.id,placement.items[account.models.size()+1].content_surface);
             }
-            for (std::size_t i=first;i<model_.ui.widgets.size();++i) if (model_.ui.widgets[i].surface==surface) {auto& r=model_.ui.widgets[i].bounds;r.left-=x;r.right-=x;r.top-=y+title_bar_.height();r.bottom-=y+title_bar_.height();}
-            y+=card.height+10;
+            y+=heights[index]+10;
         }
-        if (cards.empty()) label(enabled_models_only_?L"暂无已启用模型，切换到全部模型进行启用。":L"还没有模型。连接 DSH 后导入账号与模型。",x+16,top+22,right-x-32,13,"pools.viewport",ColorToken::text_secondary);
+        if (accounts.empty())
+            label_in(enabled_models_only_?L"暂无已启用模型，切换到「全部」后再启用。" :
+                L"还没有账号。连接 DSH 后点击「从 DSH 导入模型」。",16,18,width-32,13,"pools.viewport");
     }
     void pools_page(float x,float right,float h) {
-        button("import",L"从 DSH 导入模型",right-154,20,154,true);
-        const auto enabled=std::ranges::count_if(settings_.at("pools"),[](const Json& pool){return pool.value("enabled",false);});
-        label(std::to_wstring(account_models_.size())+L" 个账号 · "+std::to_wstring(enabled)+L" 个模型已启用",x,72,right-x-135,13,"root",ColorToken::text_secondary);
-        button("pools.filter",enabled_models_only_?L"显示全部":L"仅已启用",right-116,65,116,enabled_models_only_);
-        pools_section(List::all_pools,x,111,right,h-30);
+        const float width=right-x;
+        button("import",L"从 DSH 导入模型",right-168,18,168,true);
+        constexpr float clear_width=132;
+        button("pools.clear",L"清空账号配置",right-176-clear_width,18,clear_width,false,true);
+        std::size_t enabled=0,retired=0;
+        for (const auto& pool:settings_.at("pools")) {
+            if (pool.value("enabled",false)) ++enabled;
+            if (model_retired(pool.value("provider",""),pool.value("model",""))) ++retired;
+        }
+        Segmented filter({.items={{.label=L"全部",.key="all"},{.label=L"仅已启用",.key="enabled"}},.auto_selection=false,
+            .enabled=!busy_,.item_width=92,.height=32,.selected_index=enabled_models_only_?1:0});
+        const auto first=model_.ui.widgets.size();
+        filter.append(model_,"root","pools.segment");
+        for (std::size_t i=0;i<2 && first+i<model_.ui.widgets.size();++i) {
+            auto& item=model_.ui.widgets[first+i];
+            item.area=WidgetArea::absolute;
+            item.surface="root";
+            item.bounds={x+float(i)*92,64+title_bar_.height(),x+float(i+1)*92,96+title_bar_.height()};
+        }
+        button("pools.prune",L"清理已下架",right-118,64,118,false,retired>0 && !busy_);
+        const bool all_expanded=account_models_.empty() ||
+            std::ranges::all_of(account_models_,[&](const auto& entry){return expanded_accounts_.contains(entry.first);});
+        button("pools.expand",all_expanded?L"全部收起":L"全部展开",right-126-108,64,108,false,true);
+        auto summary=std::to_wstring(account_models_.size())+L" 个账号 · "+std::to_wstring(settings_.at("pools").size())+
+            L" 个模型 · "+std::to_wstring(enabled)+L" 个已启用";
+        if (retired) summary+=L" · "+std::to_wstring(retired)+L" 个已下架";
+        if (enabled_models_only_) summary+=L" · 仅显示已启用";
+        const float banner=notice_bar("notice.pools",104,width);
+        label(summary,x,106+banner,width-320,12,"root",ColorToken::text_secondary);
+        pools_section(x,128+banner,right,h-30);
     }
     void onboarding_page(float x,float right,float h) {
         const float width=right-x;
@@ -1661,7 +2095,7 @@ private:
             }
         } else if (wizard_step_==1) {
             label(L"打开账号卡片，启用至少一个模型；任务将自动按负载分配。",x,107,width,13,"root",ColorToken::text_secondary);
-            pools_section(List::all_pools,x,141,right,bottom);
+            pools_section(x,141,right,bottom);
         } else if (wizard_step_==2) {
             panel("wizard.queue",{x,112,right,std::min(bottom,330.f)});
             field("newQueueName",L"为任务创建一个队列",x+20,131,width-156,"wizard.queue");
@@ -1730,6 +2164,9 @@ private:
         navigation.expanded_width=w<900?166.f:196.f;
         navigation.pane_toggle_visible=false;
         navigation.search_visible=false;
+        // The pane keeps the window material visible, like a WinUI app; every
+        // opaque path still paints the ordinary pane fill.
+        navigation.backdrop_layer=backdrop_active_;
         navigation_.configure(std::move(navigation));
         navigation_.append(model_,w,client_height,title_bar_.height());
         const float inset=w<900?18.f:26.f;
@@ -1740,7 +2177,9 @@ private:
         auto& mcp_status=add("copy_mcp",WidgetKind::button,L"",std::max(210.f,w-438),-title_bar_.height(),280,32,"titlebar.titlebar");
         Button({.text=http_?L"MCP · "+widen(http_->url()).substr(7):L"MCP · stdio",.width=280}).apply(mcp_status);
         label(names.at(page_),x,19,width-166,25);
-        if (!notice_.empty()) label(notice_,x,h-24,width,12,"root",ColorToken::text_secondary);
+        // Pages with an InfoBar already show the notice as a banner.
+        if (!notice_.empty() && page_!="pools" && page_!="connection")
+            label(notice_,x,h-24,width,12,"root",ColorToken::text_secondary);
         if (page_=="sessions") {
             session_page(x,right,h);
         } else if (page_=="connection") {
@@ -1774,6 +2213,7 @@ private:
             } else {
                 button("cancel_row",L"取消",left+204,174,72,false,linked&&!receipt,"session_detail");
                 button("mark_done",L"确认处理",left+286,174,104,true,receipt&&can_read_result()&&!selected_.value("processed",false),"session_detail");
+                button("mark_failed",L"标记为失败",left+398,174,104,false,linked&&!receipt,"session_detail");
             }
             float result_top=231;
             const auto failure=can_read_result()?failure_text():std::wstring{};
@@ -1797,6 +2237,16 @@ private:
             } else label(!can_read_result() && selected_.contains("reviewState")?L"对抗审查通过后可查看开发结果":
                 result_loading_?L"正在读取结果…":result_loaded_?L"当前结果没有可显示的文本":L"尚无可读取的结果",
                 left,result_top+47,inner,13,"result",ColorToken::text_secondary);
+        }
+        if (pending_dialog_) {
+            auto options=std::exchange(pending_dialog_,std::nullopt);
+            dialog_.configure(std::move(*options));
+            WidgetLayout provisional(w,client_height);
+            append_widget_layout(provisional,model_);
+            if (!dialog_.open(model_,provisional,{})) notice_=L"对话框暂时无法打开，请重试";
+        } else if (dialog_.is_open()) {
+            try { dialog_.compose(model_); }
+            catch (const std::exception& error) { fatfish::diagnostics::caught(); notice_=widen(error.what()); }
         }
         append_widget_layout(layout_,model_);
         if (model_.focused<choice_base) model_.focused=control_id(focus_key);
@@ -1822,15 +2272,17 @@ private:
             catch (const std::exception& error) { fatfish::diagnostics::caught(); return Json{{"error",error.what()}}; }
         },[this](Json value) {
             const bool failed=value.contains("error");
-            if (failed) notice_=title(value,"error");
+            std::wstring message;
+            if (failed) message=title(value,"error");
             else {
-                notice_=L"已连接 DSH，实时目录包含 "+std::to_wstring(value.value("accounts",0))+L" 个账号和 "+
+                message=L"实时目录包含 "+std::to_wstring(value.value("accounts",0))+L" 个账号和 "+
                     std::to_wstring(value.value("models",0))+L" 个模型。";
                 const auto failures=value.value("failedProviders",0);
-                if (failures) notice_+=L"\n"+std::to_wstring(failures)+L" 个提供方的模型目录查询失败，请在 DSH 中检查配置。";
+                if (failures) message+=L"\n"+std::to_wstring(failures)+L" 个提供方的模型目录查询失败，请在 DSH 中检查配置。";
             }
-            MessageBoxW(window,notice_.c_str(),failed?L"DSH 连接失败":L"DSH 连接成功",
-                MB_OK|(failed?MB_ICONERROR:MB_ICONINFORMATION));
+            notice_=message;
+            notice_severity_=failed?InfoBarSeverity::error:InfoBarSeverity::success;
+            tell(failed?L"DSH 连接失败":L"DSH 连接成功",message);
         });
     }
     void check_dsh_version() {
@@ -1839,16 +2291,18 @@ private:
             catch (const std::exception& error) { fatfish::diagnostics::caught(); return Json{{"error",error.what()}}; }
         },[this](Json value) {
             if (value.contains("error")) {
-                notice_=title(value,"error");
-                MessageBoxW(window,notice_.c_str(),L"无法检测 DSH 版本",MB_OK|MB_ICONWARNING);
+                const auto message=title(value,"error");
+                notice_=message;
+                notice_severity_=InfoBarSeverity::error;
+                tell(L"无法检测 DSH 版本",message);
                 return;
             }
             const bool supported=value.at("supported").get<bool>();
             notice_=L"当前 DSH 版本 "+title(value,"version");
             auto message=notice_+L"\n支持的 DSH 版本 "+widen(fatfish::supported_dsh_version);
             if (!supported) message+=L"\n\n版本不匹配。请将肥鱼重工和 DSH 都升级到最新版，然后重新检测。";
-            MessageBoxW(window,message.c_str(),supported?L"DSH 版本匹配":L"DSH 版本不匹配",
-                MB_OK|(supported?MB_ICONINFORMATION:MB_ICONWARNING));
+            notice_severity_=supported?InfoBarSeverity::success:InfoBarSeverity::warning;
+            tell(supported?L"DSH 版本匹配":L"DSH 版本不匹配",message);
         });
     }
     void commit_concurrency() {
@@ -1881,6 +2335,7 @@ private:
             settings_=cluster_.update_model_field(id,field,expected,value);
             update_pools();
             notice_=L"模型配置已保存";
+            notice_severity_=InfoBarSeverity::success;
         } catch (const std::exception& error) { fatfish::diagnostics::caught();
             notice_=L"保存失败 · "+widen(error.what());
             try {settings_=cluster_.invoke("cluster_get_settings");update_pools();}
@@ -1889,6 +2344,11 @@ private:
         redraw();
     }
     void click(int control) {
+        // The ContentDialog owns the whole input scope while it is open.
+        if (dialog_.is_open()) {
+            if (control<choice_base && dialog_.invoke(model_,control)) redraw();
+            return;
+        }
         if (control>=choice_base) {
             ComboBoxChange change;
             if (ComboBox::select(model_,static_cast<std::size_t>(control-choice_base),&change))
@@ -1898,6 +2358,41 @@ private:
         auto* w=widget(model_,control);
         if (!interactive(w)) return;
         if (w->kind==WidgetKind::tab && completed_tabs_.invoke(model_,control)) {
+            redraw();
+            return;
+        }
+        if (SettingsExpander::is_header(*w)) {
+            const auto key=std::string_view(w->key);
+            const auto section_id=[&](std::string_view prefix) {
+                const auto start=prefix.size();
+                const auto end=key.find('.',start);
+                return std::string(key.substr(start,end==std::string_view::npos?key.size()-start:end-start));
+            };
+            if (key.starts_with("account.")) {
+                const auto id=section_id("account.");
+                if (!expanded_accounts_.erase(id)) expanded_accounts_.insert(id);
+                redraw();
+            } else if (key.starts_with("settings.")) {
+                const auto id=section_id("settings.");
+                if (id=="appearance" || id=="general" || id=="dsh") {
+                    const bool expanding=!expanded_settings_.value(id,false);
+                    try {
+                        expanded_settings_=cluster_.invoke("cluster_desktop_settings_expanders",
+                            {{"section",id},{"expanded",expanding}});
+                    } catch (const std::exception& error) { fatfish::diagnostics::caught();
+                        notice_=L"展开状态保存失败 · "+widen(error.what());
+                    }
+                }
+                redraw();
+            }
+            return;
+        }
+        if (Segmented::is_segment(*w)) {
+            const auto change=Segmented::pointer_down(model_,"pools.segment",Segmented::index(*w));
+            if (change.changed) {
+                enabled_models_only_=change.new_index==1;
+                viewport(List::all_pools).offset=0;
+            }
             redraw();
             return;
         }
@@ -1918,7 +2413,7 @@ private:
             redraw();
             return;
         }
-        if (w->visual==WidgetVisual::toggle_switch) {
+        if (w->visual==WidgetVisual::toggle_switch || w->visual==WidgetVisual::check_box) {
             save_schedule(w->action,!w->selected);
             return;
         }
@@ -1940,6 +2435,11 @@ private:
         if (auto page=navigation_.item_id(w->key); !page.empty()) { nav(std::move(page)); return; }
         const auto name=w->action;
         try {
+            if (name=="notice.pools.close" || name=="notice.settings.close") {
+                notice_.clear();
+                redraw();
+                return;
+            }
             if (name.starts_with("nav.")) {nav(name.substr(4));return;}
             if (name.starts_with("expand.")) {
                 const auto id=name.substr(7);
@@ -1948,6 +2448,79 @@ private:
                 return;
             }
             if (name=="copy_mcp") {notice_=copy_text(http_?widen(http_->url()):L"FatFishBox.exe --mcp")?L"已复制 MCP 地址":L"剪贴板暂不可用";redraw();return;}
+            if (name=="pools.clear") {
+                ask(L"清空账号与模型池",
+                    L"这会删除本机保存的全部账号和模型配置。DSH 中的配置不受影响，之后可以重新导入。",
+                    L"清空",[this] {
+                        job([this] { return cluster_.invoke("cluster_desktop_pools",{{"action","clear"}}); },
+                            [this](Json value) { apply_pools(value); notice_=L"已清空账号与模型池"; });
+                    });
+                return;
+            }
+            if (name=="pools.prune") {
+                ask(L"清理已下架模型",L"只删除 DSH 最近一次导入的目录里已经没有的模型；正在被任务使用的会保留。",
+                    L"清理",[this] {
+                        job([this] { return cluster_.invoke("cluster_desktop_pools",{{"action","prune_missing"}}); },
+                            [this](Json value) {
+                                const auto removed=value.value("removed",0);
+                                apply_pools(value);
+                                notice_=removed?L"已清理 "+std::to_wstring(removed)+L" 个已下架模型":L"没有需要清理的模型";
+                            });
+                    });
+                return;
+            }
+            if (name=="pools.expand") {
+                const bool all=account_models_.empty() || std::ranges::all_of(account_models_,
+                    [&](const auto& entry) {return expanded_accounts_.contains(entry.first);});
+                if (all) expanded_accounts_.clear();
+                else for (const auto& [id,models]:account_models_) expanded_accounts_.insert(id);
+                redraw();
+                return;
+            }
+            if (name.starts_with("account.delete.")) {
+                const auto id=name.substr(std::string_view("account.delete.").size());
+                const auto name_of=account_models_.contains(id) && settings_.at("accounts").contains(id)?
+                    title(settings_.at("accounts").at(id),"name"):widen(id);
+                const auto count=account_models_.contains(id)?account_models_.at(id).size():std::size_t{};
+                ask(L"删除账号 "+name_of,
+                    L"将同时删除这个账号下的 "+std::to_wstring(count)+L" 个模型配置。正在被任务使用的账号无法删除。",
+                    L"删除",[this,id] {
+                        job([this,id] { return cluster_.invoke("cluster_desktop_pools",
+                                {{"action","delete_account"},{"accountId",id}}); },
+                            [this](Json value) { apply_pools(value); notice_=L"账号已删除"; });
+                    });
+                return;
+            }
+            if (name.starts_with("pool.delete.")) {
+                const auto id=name.substr(std::string_view("pool.delete.").size());
+                ask(L"删除模型",L"只删除本机的模型配置，不会影响 DSH 中的模型。正在被任务使用的模型无法删除。",
+                    L"删除",[this,id] {
+                        job([this,id] { return cluster_.invoke("cluster_desktop_pools",
+                                {{"action","delete_pool"},{"poolId",id}}); },
+                            [this](Json value) { apply_pools(value); notice_=L"模型已删除"; });
+                    });
+                return;
+            }
+            if (name.starts_with("account.rename.")) {
+                const auto id=name.substr(std::string_view("account.rename.").size());
+                const auto key="accountName."+id;
+                const auto value=narrow(fields_[key]);
+                if (value.empty()) {notice_=L"账号名称不能为空";redraw();return;}
+                job([this,id,value] { return cluster_.invoke("cluster_desktop_pools",
+                        {{"action","rename_account"},{"accountId",id},{"name",value}}); },
+                    [this](Json value) { apply_pools(value); notice_=L"账号名称已保存"; });
+                return;
+            }
+            if (name.starts_with("account.add.")) {
+                const auto id=name.substr(std::string_view("account.add.").size());
+                const auto key="newModel."+id;
+                const auto value=narrow(fields_[key]);
+                if (value.empty()) {notice_=L"请填写模型 ID";redraw();return;}
+                job([this,id,value] { return cluster_.invoke("cluster_desktop_pools",
+                        {{"action","add_pool"},{"accountId",id},{"model",value},{"name",value}}); },
+                    [this,key](Json result) { fields_[key].clear(); apply_pools(result); notice_=L"已添加模型，可在卡片里启用"; });
+                return;
+            }
             if (name=="pools.filter") {enabled_models_only_=!enabled_models_only_;viewport(List::all_pools).offset=0;redraw();return;}
             if (name=="wizard.back") {wizard_step_=std::max(0,wizard_step_-1);viewport(List::all_pools).offset=0;viewport(List::settings).offset=0;redraw();return;}
             if (name=="wizard.copy") {wizard_copied_=copy_agent_setup();redraw();return;}
@@ -1977,17 +2550,18 @@ private:
                 const auto queue_id=current_queue_;
                 const auto queue=std::ranges::find_if(queues_,[&](const Json& row){return row.at("queueId")==queue_id;});
                 if (queue==queues_.end() || queue->value("legacy",false)) return;
-                const auto prompt=L"确定删除队列「"+title(*queue,"name")+L"」？\n\n"
-                    L"删除后，此队列将从列表中移除，Agent 无法再领取该队列的交接。"
-                    L"会话、回执和返修记录仍保存在本机。已派发的 DSH 会话会继续运行。";
-                if (MessageBoxW(window,prompt.c_str(),L"确认删除队列",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
-                job([this,queue_id] {
-                    cluster_.delete_desktop_queue(queue_id);
-                    return cluster_.invoke("cluster_desktop_queue");
-                },[this](Json selection) {
-                    switch_queue(selection.at("queueId").get<std::string>());
-                    notice_=L"队列已删除";
-                });
+                ask(L"删除队列「"+title(*queue,"name")+L"」",
+                    L"删除后，此队列将从列表中移除，Agent 无法再领取该队列的交接。会话、回执和返修记录仍保存在本机，已派发的 DSH 会话会继续运行。",
+                    L"删除队列",[this,queue_id] {
+                        job([this,queue_id] {
+                            cluster_.delete_desktop_queue(queue_id);
+                            return cluster_.invoke("cluster_desktop_queue");
+                        },[this](Json selection) {
+                            switch_queue(selection.at("queueId").get<std::string>());
+                            notice_=L"队列已删除";
+                            notice_severity_=InfoBarSeverity::success;
+                        });
+                    });
                 return;
             }
             if (name=="rename_queue") {
@@ -2019,6 +2593,15 @@ private:
                 return;
             }
             if (name=="read_row") {read_detail_result();return;}
+            if (name=="mark_failed") {
+                const auto key=selected_.at("id").get<std::string>();
+                job([this,key] {return cluster_.for_queue(current_queue_).mark_desktop_failed(key);},[this](Json) {
+                    local_snapshot();
+                    notice_=L"已标记为失败，会话已进入待处理";
+                    notice_severity_=InfoBarSeverity::success;
+                });
+                return;
+            }
             if (name=="detect_dsh") {
                 detect_dsh_profiles();
             } else if (name=="authorize_dsh_desktop") {
@@ -2102,6 +2685,7 @@ LRESULT dispatch_window_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return !control && app->in_caption(point)?HTCAPTION:HTCLIENT;
     }
+    case WM_SETTINGCHANGE: app->settings_changed();break;
     case WM_DPICHANGED: {
         auto* bounds=reinterpret_cast<RECT*>(lp);
         SetWindowPos(hwnd,nullptr,bounds->left,bounds->top,bounds->right-bounds->left,bounds->bottom-bounds->top,SWP_NOACTIVATE|SWP_NOZORDER);
@@ -2130,7 +2714,6 @@ LRESULT dispatch_window_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd,&point);
         app->wheel(point.x,point.y,GET_WHEEL_DELTA_WPARAM(wp));return 0;
     }
-    case WM_RBUTTONUP: app->session_context(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));return 0;
     case WM_LBUTTONDOWN: app->down(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));return 0;
     case WM_LBUTTONDBLCLK: app->down(GET_X_LPARAM(lp),GET_Y_LPARAM(lp),true);return 0;
     case WM_LBUTTONUP: app->up(GET_X_LPARAM(lp),GET_Y_LPARAM(lp));return 0;
@@ -2143,6 +2726,7 @@ LRESULT dispatch_window_impl(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case usage_finished: app->receive_usage();return 0;
     case sessions_finished: app->receive_sessions();return 0;
     case detail_finished: app->receive_detail_result();return 0;
+    case dialog_action: app->run_pending_action();return 0;
     case WM_TIMER:
         if (wp==usage_timer) { app->sync_usage();return 0; }
         if (wp==sessions_timer) { app->refresh_sessions_automatically();return 0; }
@@ -2176,8 +2760,8 @@ int render_offscreen(std::vector<std::wstring> arguments) {
     const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     int result=0;
     try {
-        if (arguments.size()!=2 && arguments.size()!=5)
-            throw std::runtime_error("用法：--render-offscreen <settings|sessions|pools|queues|onboarding> <output.png> [width height dpi]");
+        if (arguments.size()!=2 && arguments.size()!=5 && arguments.size()!=6)
+            throw std::runtime_error("用法：--render-offscreen <settings|sessions|pools|queues|onboarding> <output.png> [width height dpi [light|dark]]");
         const auto page=narrow(arguments[0]);
         if (page!="settings" && page!="sessions" && page!="pools" && page!="queues" && page!="onboarding" && page!="onboarding-models" && page!="onboarding-queue" && page!="onboarding-start") throw std::runtime_error("未知离屏页面");
         const auto number=[&](std::size_t index,UINT maximum) {
@@ -2187,14 +2771,20 @@ int render_offscreen(std::vector<std::wstring> arguments) {
             if (end!=value.size() || parsed==0 || parsed>maximum) throw std::runtime_error("离屏尺寸或 DPI 无效");
             return static_cast<UINT>(parsed);
         };
-        const auto width=arguments.size()==5?number(2,8192):1100;
-        const auto height=arguments.size()==5?number(3,8192):720;
-        const auto dpi=arguments.size()==5?number(4,768):96;
+        const auto width=arguments.size()>=5?number(2,8192):1100;
+        const auto height=arguments.size()>=5?number(3,8192):720;
+        const auto dpi=arguments.size()>=5?number(4,768):96;
+        std::string theme;
+        if (arguments.size()==6) {
+            const auto& value=arguments[5];
+            if (value==L"light" || value==L"dark" || value==L"system") theme=narrow(value);
+            else throw std::runtime_error("未知离屏主题");
+        }
         if (width*96<minimum_width*dpi || height*96<minimum_height*dpi)
             throw std::runtime_error("离屏尺寸小于窗口最小尺寸");
         if (FAILED(initialized)) throw std::runtime_error("离屏渲染 COM 初始化失败");
         App app;
-        app.render_offscreen(page,arguments[1],width,height,dpi);
+        app.render_offscreen(page,arguments[1],width,height,dpi,theme);
     } catch (const std::exception& error) { fatfish::diagnostics::caught();
         fatfish::mcp_diagnostic(error.what());
         result=1;
@@ -2235,6 +2825,8 @@ int WINAPI application_main(HINSTANCE instance, int show) {
     const auto initialized=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     try {
         App app;
+        try { app.prepare(Cluster().invoke("cluster_desktop_appearance")); }
+        catch (const std::exception&) { fatfish::diagnostics::caught(); app.prepare(Json::object()); }
         WNDCLASSEXW wc{sizeof(wc)};
         wc.style=CS_DBLCLKS;
         wc.hInstance=instance;wc.lpfnWndProc=dispatch_window;wc.lpszClassName=L"FatFishBoxWindow";
@@ -2245,7 +2837,7 @@ int WINAPI application_main(HINSTANCE instance, int show) {
             GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED));
         if (!RegisterClassExW(&wc)) throw std::runtime_error("窗口类注册失败");
         const auto bounds=startup_bounds();
-        const auto hwnd=CreateWindowExW(0,wc.lpszClassName,L"肥鱼重工",WS_OVERLAPPEDWINDOW,
+        const auto hwnd=CreateWindowExW(app.uses_transparent_surface()?WS_EX_NOREDIRECTIONBITMAP:0,wc.lpszClassName,L"肥鱼重工",WS_OVERLAPPEDWINDOW,
             bounds.left,bounds.top,bounds.left==CW_USEDEFAULT?bounds.right:bounds.right-bounds.left,
             bounds.top==CW_USEDEFAULT?bounds.bottom:bounds.bottom-bounds.top,nullptr,nullptr,instance,&app);
         if (!hwnd) throw std::runtime_error("窗口创建失败");

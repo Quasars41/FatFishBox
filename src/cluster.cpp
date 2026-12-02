@@ -598,6 +598,9 @@ Json catalog_import(Json& settings, const Json& catalog) {
     const auto& groups=catalog.at("groups");
     std::set<std::string> accounts;
     std::set<std::pair<std::string,std::string>> imported;
+    // The roster of the last successful import. The desktop uses it to mark a
+    // model that the provider no longer offers and to prune those entries.
+    Json roster=Json::object();
     for (const auto& group : groups) {
         auto provider = field(group, "id", 512);
         auto& account = settings["accounts"][provider];
@@ -607,6 +610,7 @@ Json catalog_import(Json& settings, const Json& catalog) {
         for (const auto& model : group.at("models")) {
             auto model_id = field(model, "id", 512);
             if (!imported.emplace(provider,model_id).second) continue;
+            roster[provider].push_back(model_id);
             auto& pools = settings["pools"];
             auto it = std::find_if(pools.begin(), pools.end(), [&](const Json& value) {
                 return value.at("provider") == provider && value.at("model") == model_id;
@@ -630,6 +634,7 @@ Json catalog_import(Json& settings, const Json& catalog) {
             pool["defaultEffort"] = fallback.is_string()?fallback:Json("");
         }
     }
+    settings["modelCatalog"]=std::move(roster);
     return {{"accounts",accounts.size()},{"models",imported.size()}};
 }
 Json rpc_state(const Dsh& dsh, const Json& row) {
@@ -2587,10 +2592,14 @@ Json Cluster::invoke_impl(std::string_view tool, const Json& input,bool internal
     if (tool=="cluster_desktop_settings_expanders") {
         const bool updating=input.contains("section");
         Database db(data_,updating);
-        auto expanded=db.state.value("desktopSettingsExpanders",Json{{"general",true}});
+        const Json defaults{{"general",true},{"appearance",true}};
+        auto expanded=db.state.value("desktopSettingsExpanders",defaults);
+        for (const auto& [key,value]:defaults.items())
+            if (!expanded.contains(key)) expanded[key]=value;
         if (updating) {
             const auto section=field(input,"section",20);
-            require(section=="general" || section=="dsh" || section=="mcp" || section=="team","未知设置分组");
+            require(section=="general" || section=="dsh" || section=="appearance" || section=="mcp" ||
+                section=="team","未知设置分组");
             expanded[section]=input.at("expanded").get<bool>();
             db.state["desktopSettingsExpanders"]=expanded;
             db.save();
@@ -2607,6 +2616,128 @@ Json Cluster::invoke_impl(std::string_view tool, const Json& input,bool internal
             db.save();
         }
         return {{"closeBehavior",db.state.value("desktopCloseBehavior","ask")}};
+    }
+    if (tool=="cluster_desktop_appearance") {
+        const bool updating=input.contains("theme") || input.contains("backdrop");
+        Database db(data_,updating);
+        auto value=db.state.value("desktopAppearance",Json{{"theme","system"},{"backdrop","mica"}});
+        if (updating) {
+            if (input.contains("theme")) {
+                const auto theme=field(input,"theme",12);
+                require(theme=="system" || theme=="light" || theme=="dark","主题模式无效");
+                value["theme"]=theme;
+            }
+            if (input.contains("backdrop")) {
+                const auto backdrop=field(input,"backdrop",12);
+                require(backdrop=="mica" || backdrop=="mica_alt" || backdrop=="acrylic" || backdrop=="opaque",
+                    "窗口材质无效");
+                value["backdrop"]=backdrop;
+            }
+            db.state["desktopAppearance"]=value;
+            db.save();
+        }
+        return value;
+    }
+    if (tool=="cluster_desktop_pools") {
+        Database db(data_,true);
+        auto& settings=db.state.at("settings");
+        auto& pools=settings.at("pools");
+        auto& accounts=settings.at("accounts");
+        const auto action=field(input,"action",32);
+        const auto using_ = [&](const std::string& pool_id) {
+            for (const auto& item:db.state.at("sessions").items())
+                if (item.value().value("poolId","")==pool_id && active(item.value())) return true;
+            return false;
+        };
+        const auto models_of = [&](const std::string& account) {
+            Json ids=Json::array();
+            for (const auto& item:pools.items())
+                if (item.value().at("provider")==account) ids.push_back(item.key());
+            return ids;
+        };
+        const auto in_use = [&](const std::string& account) {
+            for (const auto& id:models_of(account)) if (using_(id.get<std::string>())) return true;
+            return false;
+        };
+        Json summary{{"changed",false}};
+        if (action=="delete_pool") {
+            const auto pool_id=field(input,"poolId",64);
+            require(pools.contains(pool_id),"模型不存在或已删除");
+            require(!using_(pool_id),"这个模型正在被任务使用。等任务结束后再删除");
+            pools.erase(pool_id);
+            summary["changed"]=true;
+        } else if (action=="delete_account") {
+            const auto account=field(input,"accountId",512);
+            require(accounts.contains(account),"账号不存在或已删除");
+            require(!in_use(account),"这个账号有任务正在使用，暂不能删除");
+            summary["models"]=models_of(account).size();
+            for (const auto& id:models_of(account)) pools.erase(id.get<std::string>());
+            accounts.erase(account);
+            summary["changed"]=true;
+        } else if (action=="clear") {
+            for (const auto& item:pools.items())
+                require(!using_(item.key()),"还有任务正在使用模型，等任务结束后再清空");
+            summary["accounts"]=accounts.size();
+            summary["models"]=pools.size();
+            accounts=Json::object();
+            pools=Json::object();
+            summary["changed"]=true;
+        } else if (action=="rename_account") {
+            const auto account=field(input,"accountId",512);
+            require(accounts.contains(account),"账号不存在或已删除");
+            const auto name=field(input,"name",120);
+            accounts.at(account)["name"]=name;
+            summary["changed"]=true;
+        } else if (action=="rename_pool") {
+            const auto pool_id=field(input,"poolId",64);
+            require(pools.contains(pool_id),"模型不存在或已删除");
+            const auto name=field(input,"name",120);
+            pools.at(pool_id)["name"]=name;
+            summary["changed"]=true;
+        } else if (action=="add_pool") {
+            const auto account=field(input,"accountId",512);
+            require(accounts.contains(account),"账号不存在或已删除");
+            const auto model=field(input,"model",240);
+            for (const auto& item:pools.items())
+                require(!(item.value().at("provider")==account && item.value().at("model")==model),
+                    "这个账号下已经有相同的模型");
+            const auto key=id();
+            const auto name=input.value("name",model);
+            pools[key]={{"id",key},{"provider",account},{"model",model},{"enabled",false},{"concurrency",1},
+                {"effort",""},{"name",name},{"efforts",Json::array()},{"defaultEffort",""}};
+            summary["poolId"]=key;
+            summary["changed"]=true;
+        } else if (action=="prune_missing") {
+            const auto roster=settings.value("modelCatalog",Json::object());
+            require(roster.is_object() && !roster.empty(),"先导入一次模型目录，才能识别已经下架的模型");
+            std::size_t removed=0, kept=0;
+            for (auto it=pools.begin();it!=pools.end();) {
+                const auto provider=it->at("provider").get<std::string>();
+                const auto model=it->at("model").get<std::string>();
+                const auto group=roster.find(provider);
+                const bool listed=group!=roster.end() && group->is_array() &&
+                    std::ranges::any_of(group->begin(),group->end(),[&](const Json& id){return id==model;});
+                if (group!=roster.end() && !listed && !using_(it.key())) {
+                    it=pools.erase(it);
+                    ++removed;
+                } else {
+                    ++it;
+                    ++kept;
+                }
+            }
+            summary["removed"]=removed;
+            summary["kept"]=kept;
+            summary["changed"]=removed>0;
+        } else {
+            throw DispatchError("未知的账号与模型池操作",{{"reason","unknown_pools_action"}});
+        }
+        if (summary.at("changed").get<bool>()) {
+            validate_configuration(settings);
+            settings["revision"]=settings.at("revision").get<int>()+1;
+            db.save();
+        }
+        summary["settings"]=settings;
+        return summary;
     }
     if (tool=="cluster_desktop_queue") {
         if (!input.contains("queueId")) {

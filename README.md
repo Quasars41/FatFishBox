@@ -21,8 +21,8 @@
 ## 🚀 快速开始
 
 1. 在 Windows x64 上下载并解压 `FatFishBox-v<版本号>-win-x64.zip`，运行 `FatFishBox.exe`。需要 Microsoft Visual C++ 2015–2022 x64 运行库。也可以从源码构建。[GitHub Releases](https://github.com/StarBobis/FatFishBox/releases)
-2. 打开「设置 → DSH 连接」，点击「自动识别」选择已有配置，或手动填写配置文件路径。首次连接 DSH 桌面版时，先打开 DSH 完成初始化，再到肥鱼重工点击「自动授权」，按界面提示完成插件接入。
-3. 点击「测试连接」，再选「导入并启用」。进入「账号与模型池」，启用打算用于团队执行的小模型或免费模型。派发会按已启用账号的负载自动调度，最大并发可在「设置 → 常规」调整，默认 20，包含项目经理。
+2. 打开「设置 → DSH 连接」，点击「自动识别」选择已有配置，或手动填写配置文件路径。首次连接 DSH 桌面版时，先打开 DSH 完成初始化，再到肥鱼重工点击「自动授权」，按界面提示完成插件接入。「设置 → 外观」可切换跟随系统 / 浅色 / 深色主题，以及 Mica、Mica 替代、亚克力和不透明四种窗口材质。
+3. 点击「测试连接」，再选「导入并启用」。进入「账号与模型池」，启用打算用于团队执行的小模型或免费模型。这里也可以重命名或删除账号、手动添加或删除模型、清理 DSH 目录里已下架（过期）的模型，或一键清空全部账号配置。派发会按已启用账号的负载自动调度，最大并发可在「设置 → 常规」调整，默认 20，包含项目经理。
 4. 给主代理配置 MCP。在「队列管理」新建或切换到目标队列，再到「会话」点击「复制主代理提示词」，连同任务一起发给主代理。队列只在使用集群时启用，目标 Git 工作区此时需要有已提交的干净基线，便于建立独立 worktree。
 5. 在「会话」查看执行进度、待决策、失败原因和 Token 用量。程序进入托盘后，本机 MCP 会继续运行。
 
@@ -50,9 +50,9 @@ cmake --build build --config Release --parallel
 cmake --install build --config Release --prefix "out/肥鱼重工"
 ```
 
-桌面 UI 静态链接 NativeWinUI v0.1.1。CMake 首次配置时下载 `NativeWinUI-0.1.1-win-x64-lib.zip`，校验固定的 SHA-256，再链接预编译的 `NativeWinUI::UI`。构建无需本地 NativeWinUI 源码，安装时附带 SDK 的 MIT 许可和第三方许可，位于 `licenses/NativeWinUI/`。[NativeWinUI v0.1.1 发布页](https://github.com/StarBobis/NativeWinUI-Release/releases/tag/v0.1.1)
+桌面 UI 静态链接 NativeWinUI v0.1.4。CMake 首次配置时优先使用解压好的本地 SDK（`-DFATFISHBOX_NATIVEWINUI_DIR=<目录>`、环境变量 `NATIVEWINUI_SDK_DIR`，或默认的开发路径 `D:/Dev/NativeWinUI-0.1.4-win-x64-lib`）；没有本地 SDK 时下载 `NativeWinUI-0.1.4-win-x64-lib.zip`，校验固定的 SHA-256，再链接预编译的 `NativeWinUI::UI`。构建无需 NativeWinUI 源码，安装时附带 SDK 的 MIT 许可和第三方许可，位于 `licenses/NativeWinUI/`。[NativeWinUI v0.1.4 发布页](https://github.com/StarBobis/NativeWinUI-Release/releases/tag/v0.1.4)
 
-开发时可安装 Node.js 并重新配置 `-DBUILD_TESTING=ON`，构建后运行 `ctest --test-dir build -C Release --output-on-failure`。
+开发时可安装 Node.js 并重新配置 `-DBUILD_TESTING=ON`，构建后运行 `ctest --test-dir build -C Release --output-on-failure`。桌面组件与账号池的对应关系见[桌面 UI 组件统计](docs/ui-library-audit.md)。
 
 ## 📦 发布新版本
 

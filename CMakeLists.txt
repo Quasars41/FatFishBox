@@ -1,12 +1,32 @@
 cmake_minimum_required(VERSION 3.26)
-project(FatFishBox VERSION 0.1.19 LANGUAGES CXX RC)
+project(FatFishBox VERSION 0.1.20 LANGUAGES CXX RC)
 
 include(CTest)
 include(FetchContent)
-FetchContent_Declare(nativewinui_sdk
-    URL https://github.com/StarBobis/NativeWinUI-Release/releases/download/v0.1.1/NativeWinUI-0.1.1-win-x64-lib.zip
-    URL_HASH SHA256=660de6cff3a9452a239fa470f01e96ad399154dedc24a5cfcde977e3986bfca4
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+# NativeWinUI SDK. An unpacked local SDK is used when it is present, so a
+# development machine can point at a candidate build without repacking a ZIP;
+# every other machine downloads the pinned release archive.
+set(FATFISHBOX_NATIVEWINUI_VERSION 0.1.4)
+set(FATFISHBOX_NATIVEWINUI_SHA256 1bfc97921b30ae5ec4534963ba2336620927bba1f6ccf73f206b4435d34b20c8)
+set(FATFISHBOX_NATIVEWINUI_DIR "" CACHE PATH "Unpacked NativeWinUI SDK directory")
+if(NOT FATFISHBOX_NATIVEWINUI_DIR)
+    foreach(candidate "$ENV{NATIVEWINUI_SDK_DIR}"
+            "D:/Dev/NativeWinUI-${FATFISHBOX_NATIVEWINUI_VERSION}-win-x64-lib")
+        if(candidate AND EXISTS "${candidate}/lib/cmake/NativeWinUI/NativeWinUIConfig.cmake")
+            set(FATFISHBOX_NATIVEWINUI_DIR "${candidate}")
+            break()
+        endif()
+    endforeach()
+endif()
+if(FATFISHBOX_NATIVEWINUI_DIR)
+    message(STATUS "NativeWinUI: using local SDK ${FATFISHBOX_NATIVEWINUI_DIR}")
+    set(nativewinui_sdk_SOURCE_DIR "${FATFISHBOX_NATIVEWINUI_DIR}")
+else()
+    FetchContent_Declare(nativewinui_sdk
+        URL https://github.com/StarBobis/NativeWinUI-Release/releases/download/v${FATFISHBOX_NATIVEWINUI_VERSION}/NativeWinUI-${FATFISHBOX_NATIVEWINUI_VERSION}-win-x64-lib.zip
+        URL_HASH SHA256=${FATFISHBOX_NATIVEWINUI_SHA256}
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+endif()
 FetchContent_Declare(nlohmann_json
     URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
     URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa
@@ -25,10 +45,13 @@ set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
 set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(nlohmann_json httplib zstd nativewinui_sdk)
+FetchContent_MakeAvailable(nlohmann_json httplib zstd)
+if(NOT FATFISHBOX_NATIVEWINUI_DIR)
+    FetchContent_MakeAvailable(nativewinui_sdk)
+endif()
 add_subdirectory("${zstd_SOURCE_DIR}/build/cmake" "${zstd_BINARY_DIR}" EXCLUDE_FROM_ALL)
 set(NativeWinUI_DIR "${nativewinui_sdk_SOURCE_DIR}/lib/cmake/NativeWinUI")
-find_package(NativeWinUI 0.1.1 EXACT CONFIG REQUIRED NO_DEFAULT_PATH)
+find_package(NativeWinUI ${FATFISHBOX_NATIVEWINUI_VERSION} EXACT CONFIG REQUIRED NO_DEFAULT_PATH)
 
 function(fatfish_target target)
     target_compile_features(${target} PUBLIC cxx_std_20)
@@ -64,7 +87,7 @@ fatfish_target(FatFishBox)
 target_compile_definitions(FatFishBox PRIVATE FATFISHBOX_VERSION="${PROJECT_VERSION}")
 target_include_directories(FatFishBox SYSTEM PRIVATE "${httplib_SOURCE_DIR}")
 target_link_options(FatFishBox PRIVATE /MANIFEST:NO)
-target_link_libraries(FatFishBox PRIVATE fatfish_core NativeWinUI::UI user32 ole32 shell32 shcore ws2_32 comctl32)
+target_link_libraries(FatFishBox PRIVATE fatfish_core NativeWinUI::UI user32 ole32 shell32 shcore ws2_32 comctl32 dwmapi)
 install(TARGETS FatFishBox RUNTIME DESTINATION .)
 install(FILES README.md LICENSE DESTINATION .)
 install(FILES "${nativewinui_sdk_SOURCE_DIR}/LICENSE" DESTINATION licenses/NativeWinUI)
@@ -91,6 +114,10 @@ if(BUILD_TESTING)
         fatfish_target(fatfish_events_test)
         target_link_libraries(fatfish_events_test PRIVATE fatfish_core)
         add_test(NAME event_retention COMMAND $<TARGET_FILE:fatfish_events_test>)
+        add_executable(fatfish_pools_test tests/pools-test.cpp)
+        fatfish_target(fatfish_pools_test)
+        target_link_libraries(fatfish_pools_test PRIVATE fatfish_core)
+        add_test(NAME pool_administration COMMAND $<TARGET_FILE:fatfish_pools_test>)
         add_test(NAME session_monitor
             COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/session-monitor.mjs" $<TARGET_FILE:fatfish_monitor_test>)
         add_test(NAME message_supplements
